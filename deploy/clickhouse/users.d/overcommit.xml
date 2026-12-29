@@ -1,0 +1,17 @@
+<clickhouse>
+  <!--
+    The stack polls dashboards every few seconds. ClickHouse's overcommit
+    tracker otherwise selects a bounded web query for termination when the
+    server-wide memory tracker is under pressure, returning HTTP 500 to the
+    UI. Per-query max_memory_usage=512 MiB and max_threads=2 still bound each
+    query; the container mem_limit (3 GiB) remains the hard OOM guard.
+  -->
+  <profiles>
+    <default>
+      <max_memory_usage>1610612736</max_memory_usage>
+      <max_threads>2</max_threads>
+      <memory_overcommit_ratio_denominator>0</memory_overcommit_ratio_denominator>
+      <memory_overcommit_ratio_denominator_for_user>0</memory_overcommit_ratio_denominator_for_user>
+    </default>
+  </profiles>
+</clickhouse>

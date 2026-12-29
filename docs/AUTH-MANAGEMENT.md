@@ -1,0 +1,167 @@
+# 认证管理（FreeRADIUS）功能盘点与菜单设计
+
+本文记录当前 FreeRADIUS 3.2.11 + MariaDB 部署实际提供的管理面，以及
+Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
+
+- **已接入**：当前 Web 已有页面/API。
+- **可接入**：FreeRADIUS 已安装且 SQL 查询已启用，只缺管理界面。
+- **不适用**：当前部署未启用对应模块（PAP 强制门户，无 EAP/TLS、代理、IP 池）。
+
+## 1. 当前部署形态
+
+- NAS：OPNsense Captive Portal，zone 0，PAP。
+- FreeRADIUS：`freeradius/freeradius-server:3.2.11`，SQL 模块 `rlm_sql_mysql`。
+- 数据库：MariaDB 10.11，库名由 `RADIUS_DB_NAME` 指定（当前 `radius`）。
+- SQL 查询：`mods-config/sql/main/mysql/queries.conf` 默认用户、组、计费、
+  post-auth、Simultaneous-Use 查询均已启用。bootstrap 还会在
+  `sites-available/default` 与 `inner-tunnel` 的 `session { ... }` 中启用
+  `sql`，否则 `Simultaneous-Use` 检查不会执行。
+- 并发在线数：FreeRADIUS 每次认证动态解析生效值（用户个人 > 用户组 >
+  默认 3），范围 1–6；历史用户无需回填。
+- 客户端：已改为 SQL `nas` 表（`read_clients = yes`）；`clients.conf`
+  仅保留注释，OPNsense 客户端由 bootstrap 写入 `nas` 表。
+- 证书/EAP/代理/IP 池：未使用。
+
+## 2. FreeRADIUS SQL 管理面
+
+| 表 / 接口 | 用途 | 当前状态 | 控制台归类 |
+|---|---|---|---|
+| `radcheck` | 用户检查属性（密码、Simultaneous-Use、Expiration 等） | 已接入：密码 + 并发在线数 | 认证管理 → 用户管理 |
+| `radreply` | 用户回复属性（Session-Timeout、Idle-Timeout 等） | 已接入，仅 3 个超时 | 认证管理 → 用户管理 |
+| `radgroupcheck` | 用户组检查属性 | 已接入：通用属性 + 组级并发在线数 | 认证管理 → 用户组 |
+| `radgroupreply` | 用户组回复属性 | 已接入：通用属性 | 认证管理 → 用户组 |
+| `radusergroup` | 用户与用户组关系 | 已接入 | 认证管理 → 用户组 |
+| `nas` | SQL NAS 客户端（地址、共享密钥、类型） | 已接入，`read_clients = yes` | 认证管理 → NAS 客户端 |
+| `nasreload` | NAS 重载时间，供 Simultaneous-Use 判断 | 表已建 | 随 NAS 管理自动维护 |
+| `radpostauth` | 认证结果日志（用户名、Accept/Reject、时间） | 已写入，无界面 | 认证管理 → 认证日志 |
+| `radacct` | 计费/会话记录 | 已接入 | 审计工作台 → 会话管理 |
+| `radippool` | IP 池 | 当前 schema 无此表，未启用 | 不适用 |
+| `radmin` 控制 socket | 服务器状态、模块、客户端热操作 | 二进制存在，socket 未配置 | 暂不接入（系统健康已覆盖容器状态） |
+| EAP / TLS / 证书 | 802.1X、EAP-TLS | 未启用（本方案不做证书） | 不适用 |
+| Proxy / Realm | 跨域代理认证 | 未启用（单 NAS 本地认证） | 不适用 |
+
+## 3. 建议菜单
+
+```text
+认证管理
+  ├─ 用户管理        /admin/radius-users       radcheck + radreply
+  ├─ 用户组          /admin/radius-groups      radgroupcheck + radgroupreply + radusergroup
+  ├─ NAS 客户端      /admin/radius-nas         nas + nasreload
+  ├─ 认证日志        /admin/radius-auth-log    radpostauth（只读）
+  └─ 计费记录        /sessions?state=history   radacct（复用会话管理）
+
+系统管理
+  ├─ 系统设置
+  ├─ 审计日志
+  └─ 系统健康
+```
+
+“RADIUS 用户”页面改名为“用户管理”，从“系统管理”移入“认证管理”。
+“计费记录”不重复造页面，直接链接到会话管理的历史记录视图。
+
+## 4. 数据与接口约定
+
+### 4.1 用户组
+
+- 组名：沿用用户名的 Unicode 规则，1–64 字符，NFC 规范化。
+- `radgroupcheck` / `radgroupreply`：每组可有多条 `attribute/op/value`。
+- `radusergroup`：`username`、`groupname`、`priority`。
+- 删除组只删除组属性和成员关系，不删除用户。
+- 写操作使用 MariaDB `GET_LOCK` 按组名串行化，事务提交。
+
+### 4.2 NAS 客户端
+
+- `nas.nasname`：IP 或 CIDR；`secret` 只写不回显。
+- 启用 `read_clients = yes` 后，SQL 客户端与 `clients.conf` 静态客户端合并。
+- 为避免同一 NAS 重复定义，bootstrap 将 OPNsense 客户端写入 `nas` 表，
+  并移除 `clients.conf` 中的静态 OPNsense 条目。
+- `nas.secret` 在 FreeRADIUS 自带 schema 中为 `varchar(60)`，bootstrap 会扩到
+  `varchar(128)` 以容纳 64 位 hex 共享密钥。
+- 修改 NAS 共享密钥后必须同步修改 OPNsense 的 RADIUS 共享密钥，否则认证失败。
+- bootstrap 还会幂等写入本地探测客户端 `nasname=127.0.0.1`、
+  `shortname=audit-health`（密钥 `RADIUS_PROBE_SECRET`，由 bootstrap 生成）。
+  它是 ops-agent 健康检查用的本机探测客户端，不是真实 NAS，**必须保留**；
+  该行在 NAS 客户端页面隐藏，API 也拒绝编辑/删除；
+  OPNsense 行不受影响。新增/变更该行后需重启 FreeRADIUS 才会加载。
+
+### 4.3 认证日志
+
+- 只读，数据源 `radpostauth`。
+- 只查询 `id, username, reply, authdate, class`，**永不查询/返回 `pass`**。
+- 支持用户名、结果（Access-Accept / Access-Reject）、时间范围筛选和分页。
+- 默认按 `authdate DESC`。
+- 默认过滤健康探测账号 `__audit_health_probe__`（每 10–15 秒一次的
+  `radtest` 会写入 `radpostauth`），真实用户日志不受影响。
+
+### 4.4 并发在线数（Simultaneous-Use）
+
+- 每个账号的并发在线上限为 **1–6 的整数**，默认 **3**；用户组也可以设置
+  1–6。
+- 生效顺序：**用户个人设置 > 用户组设置 > 默认 3**。用户组按
+  `radusergroup.priority` 升序选择第一个有有效设置的组。
+- 只在认证时检查：当前 open 的 `radacct` 行数达到生效值时，下一次
+  RADIUS 认证返回 `Access-Reject`；不会主动踢掉已在线会话。
+- 历史用户无需迁移：没有个人/组设置时，FreeRADIUS SQL 每次认证动态返回
+  3。
+- API 字段：
+  - 用户新增/更新：`concurrentLimit` 为 1–6；`null` 或省略表示不设个人
+    覆盖（更新时省略 = 保留原值）。
+  - 用户组新增/更新：`concurrentLimit` 为 1–6；`null` 表示不设组覆盖，
+    更新时省略 = 保留原值。
+  - 用户列表返回个人值 `concurrentLimit`、生效值
+    `effectiveConcurrentLimit` 和来源 `concurrentLimitSource`
+    （`user` / `group` / `default`）；用户组列表返回 `concurrentLimit`。
+- `Simultaneous-Use` 不作为通用检查属性暴露：用户组 API 会剥离该属性
+  并用专用字段写入，保证每个用户/组只有一条 `Simultaneous-Use`。
+- FreeRADIUS 前置条件（bootstrap 幂等完成）：
+  - `sites-available/default` 与 `sites-available/inner-tunnel` 的
+    `session { ... }` 中启用 `sql`；缺少它时 `Simultaneous-Use` 完全不生效。
+  - `queries.conf` 的 `authorize_check_query` 返回唯一一条生效值
+    （个人 > 组 > 默认 3），`authorize_group_check_query` 排除
+    `Simultaneous-Use`，避免重复。
+  - `simul_count_query` / `simul_verify_query` 使用未结束的 `radacct` 行
+    计数。
+- 取值不在 1–6 内的历史/手工值会被 SQL 忽略并按下一级回退，Web 端与
+  FreeRADIUS 的行为保持一致。
+- 修改这些 FreeRADIUS 配置后需要重启：
+  `docker restart audit-freeradius`。
+
+### 4.5 健康检查（RADIUS 维度）
+
+- `/api/admin/health` 新增 `radius` 维度，数据来自 ops-agent
+  `GET /health/radius`：在 freeradius 容器内用本地探测客户端
+  （`nas` 表 `127.0.0.1` / `audit-health`）发一次已知错误密码的
+  `radtest`，5 秒内返回 `Access-Reject` 才算正常；超时、无响应、
+  Access-Accept/Challenge 或提示共享密钥错误均判异常。
+- 同时统计 `radius.log` 中最近 `RADIUS_INVALID_WINDOW_SECONDS`
+  （默认 900 秒）内的 `invalid Message-Authenticator` 行数，非 0 即在
+  系统健康页告警——这是 OPNsense 与 `nas.secret` 不一致的直接信号。
+- 探测结果缓存 10 秒，避免健康页 15 秒轮询或并发请求打爆 `radtest`。
+
+## 5. 分阶段
+
+### Phase 1（本次）
+
+1. “认证管理”一级菜单 + 用户管理/用户组/NAS 客户端/认证日志/计费记录二级菜单。
+2. 用户组 CRUD 与成员关系。
+3. NAS 客户端 CRUD（启用 SQL clients，迁移 OPNsense 客户端）。
+4. 认证日志只读查询。
+5. 用户管理改名并迁移到“认证管理”。
+
+### Phase 2（后续）
+
+1. 用户/组任意 RADIUS 属性编辑（高级属性；用户组已接入，用户仍限超时字段）。
+2. `Simultaneous-Use` 在线数策略与提示：**已实现**。默认 3、可选 1–6，
+   用户 > 用户组 > 默认；用户/组对话框可编辑，列表展示生效值和来源；
+   bootstrap 启用 `session { sql }` 并改写 SQL authorize 查询。
+3. 属性字典参考页。
+4. 可选：`radmin` 控制 socket 的服务器状态页。
+
+## 6. 安全约束
+
+- NAS secret、用户密码只写不回显；列表接口不返回密码字段。
+- 并发在线数只接受 1–6 的整数；`Simultaneous-Use` 由专用字段唯一写入。
+- `radpostauth.pass` 不进入任何 API 响应。
+- 所有写操作写 `audit_ui.audit_log`。
+- 认证日志、用户、组、NAS 的读接口仅 `admin` 角色可访问。
+- 不在浏览器端保存/展示 RADIUS 共享密钥。

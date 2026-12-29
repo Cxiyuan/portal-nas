@@ -1,0 +1,103 @@
+name: Build and push images
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      make_public:
+        description: "Best effort: set the four GHCR packages to public (needs package admin)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAMESPACE: cxiyuan
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: web
+            context: apps/web
+            image: portal-nas-web
+          - name: ops-agent
+            context: deploy/ops-agent
+            image: portal-nas-ops-agent
+          - name: session-collector
+            context: services/session-collector
+            image: portal-nas-session-collector
+          - name: zeek
+            context: zeek
+            image: portal-nas-zeek
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short,prefix=sha-
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.context }}/Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max
+
+  make-public:
+    name: Make GHCR packages public (best effort)
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.make_public == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Try to change package visibility
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for pkg in portal-nas-web portal-nas-ops-agent portal-nas-session-collector portal-nas-zeek; do
+            echo "Trying to make ${pkg} public"
+            if gh api --method PATCH "/user/packages/container/${pkg}" -f visibility=public >/dev/null 2>&1; then
+              echo "${pkg}: public"
+            else
+              echo "::warning::${pkg}: GITHUB_TOKEN could not change visibility; set it manually in the package settings"
+            fi
+          done

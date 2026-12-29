@@ -1,0 +1,15 @@
+[Unit]
+Description=Audit stack RADIUS firewall (DOCKER-USER + firewalld)
+Documentation=file:///root/data/stack/deploy/README.md
+Requires=docker.service
+After=docker.service firewalld.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=@FIREWALL_SCRIPT@
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+tests/
+README.md
+.pytest_cache/

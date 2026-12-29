@@ -1,0 +1,5 @@
+clickhouse-writer/build/
+clickhouse-writer/.git/
+**/*.o
+**/*.so
+**/*.a

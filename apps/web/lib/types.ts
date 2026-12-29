@@ -1,0 +1,284 @@
+export type Role = "admin" | "auditor";
+
+export interface SessionUser {
+  username: string;
+  role: Role;
+}
+
+export type EventType = "dns" | "tls" | "http" | "quic";
+
+export type IdentityStatus = "mapped" | "unmapped";
+
+export interface TrendPoint {
+  time: string;
+  dns: number;
+  tls: number;
+  http: number;
+  quic: number;
+}
+
+export interface DomainCount {
+  domain: string;
+  count: number;
+}
+
+export interface IpCount {
+  ip: string;
+  count: number;
+}
+
+export interface EventItem {
+  ts: string;
+  type: EventType;
+  account: string | null;
+  identityStatus: IdentityStatus;
+  principalType: string | null;
+  ip: string;
+  host: string;
+  target: string;
+  detail: string;
+  uid: string;
+  communityId: string;
+}
+
+export interface EventsResponse {
+  items: EventItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  order: "asc" | "desc";
+}
+
+export interface SessionItem {
+  sessionId: string;
+  account: string;
+  principalType: string;
+  ip: string;
+  mac: string;
+  start: string;
+  end: string | null;
+  bytesIn: number;
+  bytesOut: number;
+  authMethod: string;
+  zone: number;
+  nasId: string;
+  endReason: string;
+}
+
+export interface RecentSession {
+  sessionId: string;
+  account: string;
+  principalType: string;
+  ip: string;
+  mac: string;
+  start: string;
+  /** API contract alias for the session start time. */
+  since: string;
+}
+
+export interface SessionsResponse {
+  items: SessionItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  state: "online" | "history";
+}
+
+export interface OverviewResponse {
+  onlineUsers: number;
+  onlineDevices: number;
+  activeIps: number;
+  events: Record<EventType, number>;
+  /** Successful HTTP Host, established TLS SNI, and observed QUIC SNI; never DNS qnames. */
+  topDomains: DomainCount[];
+  /** Actual server_ip of successful HTTP, established TLS, and observed QUIC connections. */
+  topIps: IpCount[];
+  recentSessions: RecentSession[];
+  trend: TrendPoint[];
+  generatedAt: string;
+}
+
+export interface AccountIpHistory {
+  ip: string;
+  first: string;
+  last: string;
+  sessions: number;
+}
+
+export interface AccountDetailResponse {
+  account: string;
+  range: { from: string; to: string };
+  ips: AccountIpHistory[];
+  /** Same connection-based definition as Overview topDomains. */
+  topDomains: DomainCount[];
+  eventCounts: Record<EventType, number>;
+  sessions: SessionItem[];
+  timeline: TrendPoint[];
+  totals: { events: number; sessions: number };
+  generatedAt: string;
+}
+
+export type ConcurrentLimitSource = "user" | "group" | "default";
+
+export interface RadiusUser {
+  username: string;
+  hasPassword: boolean;
+  sessionTimeout: number | null;
+  idleTimeout: number | null;
+  interimInterval: number | null;
+  /** Explicit personal Simultaneous-Use value (1-6), null = no override. */
+  concurrentLimit: number | null;
+  /** Effective limit after user -> group -> default resolution. */
+  effectiveConcurrentLimit: number;
+  concurrentLimitSource: ConcurrentLimitSource;
+}
+
+export interface RadiusUsersResponse {
+  items: RadiusUser[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface RadiusAttribute {
+  attribute: string;
+  op: string;
+  value: string;
+}
+
+export interface RadiusGroup {
+  groupname: string;
+  members: string[];
+  memberCount: number;
+  checkAttributes: RadiusAttribute[];
+  replyAttributes: RadiusAttribute[];
+  /** Group-level Simultaneous-Use value (1-6), null = no group override. */
+  concurrentLimit: number | null;
+}
+
+export interface RadiusGroupsResponse {
+  items: RadiusGroup[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface RadiusNas {
+  id: number;
+  nasname: string;
+  shortname: string;
+  type: string;
+  ports: number | null;
+  hasSecret: boolean;
+  server: string;
+  community: string;
+  description: string;
+}
+
+export interface RadiusNasResponse {
+  items: RadiusNas[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface RadiusAuthLogEntry {
+  id: number;
+  username: string;
+  reply: string;
+  authdate: string;
+  class: string | null;
+}
+
+export interface RadiusAuthLogResponse {
+  items: RadiusAuthLogEntry[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export type SettingGroup =
+  | "radius"
+  | "zeek"
+  | "clickhouse"
+  | "collector"
+  | "opnsense";
+
+export type SettingInput = "number" | "text" | "url" | "password" | "logs";
+
+export interface SettingOption {
+  value: string;
+  label: string;
+}
+
+export interface SettingItem {
+  key: string;
+  group: SettingGroup;
+  label: string;
+  description: string;
+  input: SettingInput;
+  value: string | null;
+  isSecret: boolean;
+  configured: boolean;
+  masked?: string;
+  source: "database" | "default";
+  min?: number;
+  max?: number;
+  placeholder?: string;
+  options?: SettingOption[];
+}
+
+export interface SettingsResponse {
+  items: SettingItem[];
+}
+
+export interface HealthCheck {
+  ok: boolean;
+  latencyMs?: number;
+  lastEventAt?: string | null;
+  lastPollAt?: string | null;
+  openSessions?: number;
+  suspectClientIps?: number;
+  multiClientIpSessions?: number;
+  version?: string;
+  source?: string;
+  detail?: string;
+  dependencies?: Record<string, boolean>;
+  error?: string;
+}
+
+export interface RadiusHealth extends HealthCheck {
+  probeReply?: string;
+  invalidAuthenticatorCount?: number;
+  lastInvalidAuthenticatorAt?: string | null;
+  logAvailable?: boolean;
+}
+
+export interface HealthResponse {
+  clickhouse: HealthCheck;
+  mariadb: HealthCheck;
+  zeek: HealthCheck;
+  collector: HealthCheck;
+  opsAgent: HealthCheck;
+  radius: RadiusHealth;
+  checkedAt: string;
+}
+
+export interface ApplyResult {
+  ok: boolean;
+  service?: string;
+  appliedAt?: string;
+  restarted?: string[];
+  retentionDays?: number;
+  tables?: string[];
+  message?: string;
+}
+
+export interface ApiErrorPayload {
+  error: string;
+  details?: string[];
+}
+
+export interface LoginResponse {
+  user: SessionUser;
+}

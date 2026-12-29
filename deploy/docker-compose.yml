@@ -1,0 +1,435 @@
+# Audit stack — CentOS 7.9 / Docker CE 26.1.4 / Compose v2.27.1
+#
+# Written against Compose file format 2.4 for maximum compatibility with
+# `docker compose` v2. Run with:
+#   docker compose --env-file .env -f docker-compose.yml up -d
+#
+# Network model
+# -------------
+# core  (internal): MariaDB, ClickHouse, FreeRADIUS, web, collector, ops-agent.
+#                   No route to the outside world. ClickHouse has a fixed
+#                   address (172.30.240.10) so Zeek, which uses host
+#                   networking, can reach it without publishing a port.
+# edge  (bridge):   FreeRADIUS and web (published ports must be reachable from
+#                   the LAN) and session-collector (needs to call the OPNsense
+#                   API). MariaDB/ClickHouse/ops-agent are NOT on this network.
+#
+# Only these host ports are published:
+#   10.44.77.9:1812/udp, 1813/udp  FreeRADIUS (restricted by DOCKER-USER)
+#   10.44.77.9:80/tcp              web UI (host 80 -> container 3000)
+# ClickHouse, MariaDB and ops-agent have no published ports.
+#
+# Application images
+# ------------------
+# The four services with a build: section default to the GHCR images built by
+# .github/workflows/images.yml. Pull them with `docker compose pull` and start
+# with `docker compose up -d --no-build`; local `docker compose build` still
+# works and tags the results with the same names. Override WEB_IMAGE,
+# OPS_AGENT_IMAGE, COLLECTOR_IMAGE or ZEEK_IMAGE in .env to pin a sha-<short>
+# tag (or to use local names such as audit-web:local).
+
+version: "2.4"
+
+services:
+  mariadb:
+    image: mariadb:10.11.20
+    container_name: audit-mariadb
+    restart: unless-stopped
+    mem_limit: ${MARIADB_MEM_LIMIT:-512m}
+    stop_grace_period: 30s
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?MARIADB_ROOT_PASSWORD is required}
+      MARIADB_DATABASE: ${UI_DB_NAME:-audit_ui}
+      MARIADB_USER: ${UI_DB_USER:-audit_ui}
+      MARIADB_PASSWORD: ${UI_DB_PASSWORD:?UI_DB_PASSWORD is required}
+      # Used by 20-databases-users.sh and by bootstrap-freeradius.sh.
+      UI_DB_NAME: ${UI_DB_NAME:-audit_ui}
+      UI_DB_USER: ${UI_DB_USER:-audit_ui}
+      UI_DB_PASSWORD: ${UI_DB_PASSWORD:?UI_DB_PASSWORD is required}
+      RADIUS_DB_NAME: ${RADIUS_DB_NAME:-radius}
+      RADIUS_DB_USER: ${RADIUS_DB_USER:-radius}
+      RADIUS_DB_PASSWORD: ${RADIUS_DB_PASSWORD:?RADIUS_DB_PASSWORD is required}
+    volumes:
+      - "${DATA_ROOT:-/root/data}/volumes/mariadb:/var/lib/mysql:Z"
+      - "./mariadb/conf.d/audit.cnf:/etc/mysql/conf.d/audit.cnf:ro,Z"
+      - "../contracts/mariadb-ui-schema.sql:/docker-entrypoint-initdb.d/10-ui-schema.sql:ro,Z"
+      - "./mariadb/init/20-databases-users.sh:/docker-entrypoint-initdb.d/20-databases-users.sh:ro,Z"
+    networks:
+      - core
+    healthcheck:
+      test: ["CMD-SHELL", "healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1 || mysqladmin ping --silent -uroot -p\"$$MARIADB_ROOT_PASSWORD\" >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    logging: &default-logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8.33.6
+    container_name: audit-clickhouse
+    restart: unless-stopped
+    # Test/dev default. Production (12 GB host) uses CH_MEM_LIMIT=6g.
+    mem_limit: ${CH_MEM_LIMIT:-2560m}
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      CLICKHOUSE_DB: ${CH_DB:-audit}
+      CLICKHOUSE_USER: ${CH_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+    volumes:
+      - "${DATA_ROOT:-/root/data}/volumes/clickhouse:/var/lib/clickhouse:Z"
+      - "${DATA_ROOT:-/root/data}/volumes/clickhouse-logs:/var/log/clickhouse-server:Z"
+      - "../contracts/clickhouse-schema.sql:/docker-entrypoint-initdb.d/01-audit-schema.sql:ro,Z"
+      - "./clickhouse/users.d/overcommit.xml:/etc/clickhouse-server/users.d/overcommit.xml:ro,Z"
+      - "./clickhouse/config.d/memory.xml:/etc/clickhouse-server/config.d/memory.xml:ro,Z"
+    networks:
+      core:
+        ipv4_address: 172.30.240.10
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user \"$${CLICKHOUSE_USER:-default}\" --password \"$${CLICKHOUSE_PASSWORD:-}\" --query 'SELECT 1' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    logging: *default-logging
+
+  freeradius:
+    image: freeradius/freeradius-server:3.2.11
+    container_name: audit-freeradius
+    restart: unless-stopped
+    mem_limit: 192m
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      # The image keeps its configuration at /etc/freeradius; /etc/raddb is a
+      # symlink to it. Mount the real directory (bootstrap-freeradius.sh
+      # detects it and writes FREERADIUS_RADDB_CONTAINER_PATH into .env).
+      - "${DATA_ROOT:-/root/data}/volumes/freeradius/raddb:${FREERADIUS_RADDB_CONTAINER_PATH:-/etc/freeradius}:z"
+      - "${DATA_ROOT:-/root/data}/volumes/freeradius/log:/var/log/freeradius:z"
+    ports:
+      - "${RADIUS_BIND_IP:-10.44.77.9}:1812:1812/udp"
+      - "${RADIUS_BIND_IP:-10.44.77.9}:1813:1813/udp"
+    networks:
+      - core
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qa '[f]reeradius' /proc/[0-9]*/cmdline"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  zeek:
+    build:
+      context: ../zeek
+      dockerfile: Dockerfile
+    image: ${ZEEK_IMAGE:-ghcr.io/cxiyuan/portal-nas-zeek:latest}
+    container_name: audit-zeek
+    restart: unless-stopped
+    mem_limit: ${ZEEK_MEM_LIMIT:-768m}
+    # Source the ops-agent-generated env, then exec the image's normal
+    # entrypoint (which requires ZEEK_IFACE and uses ZEEK_CAPTURE_FILTER).
+    entrypoint: ["/bin/sh", "-c", "set -a; if [ -f /run/audit/zeek/zeek.env ]; then . /run/audit/zeek/zeek.env; fi; set +a; exec /usr/local/bin/clickhouse-zeek-entrypoint"]
+    # SPAN capture requires host networking. No privileged mode.
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    # Docker 26 + SELinux build labels can leak MCS categories into image
+    # files. The container needs to exec the entrypoint from the image.
+    security_opt:
+      - label=disable
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      ZEEK_INTERFACE: ${ZEEK_INTERFACE:-}
+      ZEEK_IFACE: ${ZEEK_INTERFACE:-}
+      ZEEK_BPF_FILTER: ${ZEEK_BPF_FILTER:-}
+      ZEEK_CAPTURE_FILTER: ${ZEEK_BPF_FILTER:-}
+      ZEEK_ENABLED_LOGS: ${ZEEK_ENABLED_LOGS:-conn,dns,ssl,http,quic}
+      ZEEK_RUNTIME_DIR: /run/audit/zeek
+      # Fixed address of the ClickHouse container on the internal core
+      # network. Zeek runs with network_mode: host, so it cannot use Docker
+      # DNS. clickhouse-writer reads CLICKHOUSE_URL (HTTP interface).
+      CLICKHOUSE_URL: "http://${ZEEK_CH_HOST:-172.30.240.10}:${ZEEK_CH_PORT:-8123}"
+      CLICKHOUSE_HOST: ${ZEEK_CH_HOST:-172.30.240.10}
+      CLICKHOUSE_PORT: ${ZEEK_CH_PORT:-8123}
+      CLICKHOUSE_DB: ${CH_DB:-audit}
+      CLICKHOUSE_DATABASE: ${CH_DB:-audit}
+      CLICKHOUSE_USER: ${CH_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
+      CLICKHOUSE_TABLE_PREFIX: zeek_
+      CH_HOST: ${ZEEK_CH_HOST:-172.30.240.10}
+      CH_PORT: ${ZEEK_CH_PORT:-8123}
+      CH_DB: ${CH_DB:-audit}
+      CH_USER: ${CH_USER:-default}
+      CH_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
+    volumes:
+      # Ops-agent rewrites these files; the compose entrypoint above sources
+      # /run/audit/zeek/zeek.env before starting Zeek.
+      - "${DATA_ROOT:-/root/data}/stack/runtime/zeek:/run/audit/zeek:ro,z"
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qa '[z]eek' /proc/[0-9]*/cmdline"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging: *default-logging
+
+  session-collector:
+    build:
+      context: ../services/session-collector
+      dockerfile: Dockerfile
+    image: ${COLLECTOR_IMAGE:-ghcr.io/cxiyuan/portal-nas-session-collector:latest}
+    container_name: audit-session-collector
+    restart: unless-stopped
+    mem_limit: ${COLLECTOR_MEM_LIMIT:-192m}
+    security_opt:
+      - label=disable
+    # Source the ops-agent-generated settings on every container start, then
+    # exec the collector so signals/PID 1 behave normally.
+    command: ["/bin/sh", "-c", "set -a; [ -f /run/audit/collector/collector.env ] && . /run/audit/collector/collector.env; set +a; exec python -m collector"]
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      OPNSENSE_URL: ${OPNSENSE_URL:?OPNSENSE_URL is required}
+      OPNSENSE_API_KEY: ${OPNSENSE_API_KEY:?OPNSENSE_API_KEY is required}
+      OPNSENSE_API_SECRET: ${OPNSENSE_API_SECRET:?OPNSENSE_API_SECRET is required}
+      OPNSENSE_ZONE_ID: ${OPNSENSE_ZONE_ID:-0}
+      OPNSENSE_VERIFY_TLS: ${OPNSENSE_VERIFY_TLS:-false}
+      COLLECTOR_POLL_SECONDS: ${COLLECTOR_POLL_SECONDS:-10}
+      DATA_ROOT: /root/data
+      ASSET_DB: ${UI_DB_NAME:-audit_ui}
+      COLLECTOR_RUNTIME_DIR: /run/audit/collector
+      # RADIUS/radacct database (separate from audit_ui).
+      MARIADB_HOST: mariadb
+      MARIADB_PORT: "3306"
+      MARIADB_DATABASE: ${RADIUS_DB_NAME:-radius}
+      MARIADB_USER: ${RADIUS_DB_USER:-radius}
+      MARIADB_PASSWORD: ${RADIUS_DB_PASSWORD:?RADIUS_DB_PASSWORD is required}
+      RADIUS_DB_HOST: mariadb
+      RADIUS_DB_PORT: "3306"
+      RADIUS_DB_NAME: ${RADIUS_DB_NAME:-radius}
+      RADIUS_DB_USER: ${RADIUS_DB_USER:-radius}
+      RADIUS_DB_PASSWORD: ${RADIUS_DB_PASSWORD:?RADIUS_DB_PASSWORD is required}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_DB: ${CH_DB:-audit}
+      CLICKHOUSE_USER: ${CH_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
+      CH_HOST: clickhouse
+      CH_PORT: "8123"
+      CH_DB: ${CH_DB:-audit}
+      CH_DATABASE: ${CH_DB:-audit}
+      CH_USER: ${CH_USER:-default}
+      CH_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
+    volumes:
+      - "${DATA_ROOT:-/root/data}/stack/runtime/collector:/run/audit/collector:ro,z"
+      # The collector writes $DATA_ROOT/runtime/collector.health.json; the
+      # web UI mounts the same directory read-only.
+      - "${DATA_ROOT:-/root/data}/runtime:/root/data/runtime:z"
+    networks:
+      - core
+      - edge
+    healthcheck:
+      test: ["CMD", "python", "-m", "collector.healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: Dockerfile
+    image: ${WEB_IMAGE:-ghcr.io/cxiyuan/portal-nas-web:latest}
+    container_name: audit-web
+    restart: unless-stopped
+    mem_limit: ${WEB_MEM_LIMIT:-512m}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      ops-agent:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      TZ: ${TZ:-Asia/Shanghai}
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET is required}
+      NEXTAUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET is required}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+      AUTH_URL: ${NEXTAUTH_URL:?NEXTAUTH_URL is required}
+      NEXTAUTH_URL: ${NEXTAUTH_URL:?NEXTAUTH_URL is required}
+      AUTH_TRUST_HOST: "true"
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
+      # audit_ui database.
+      DB_HOST: mariadb
+      DB_PORT: "3306"
+      DB_NAME: ${UI_DB_NAME:-audit_ui}
+      DB_USER: ${UI_DB_USER:-audit_ui}
+      DB_PASSWORD: ${UI_DB_PASSWORD:?UI_DB_PASSWORD is required}
+      MARIADB_HOST: mariadb
+      MARIADB_PORT: "3306"
+      MARIADB_DATABASE: ${UI_DB_NAME:-audit_ui}
+      MARIADB_USER: ${UI_DB_USER:-audit_ui}
+      MARIADB_PASSWORD: ${UI_DB_PASSWORD:?UI_DB_PASSWORD is required}
+      # radius database (radcheck/radreply/radacct administration).
+      RADIUS_DB_HOST: mariadb
+      RADIUS_DB_PORT: "3306"
+      RADIUS_DB_NAME: ${RADIUS_DB_NAME:-radius}
+      RADIUS_DB_USER: ${RADIUS_DB_USER:-radius}
+      RADIUS_DB_PASSWORD: ${RADIUS_DB_PASSWORD:?RADIUS_DB_PASSWORD is required}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_DB: ${CH_DB:-audit}
+      CLICKHOUSE_DATABASE: ${CH_DB:-audit}
+      CLICKHOUSE_USER: ${CH_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
+      CH_HOST: clickhouse
+      CH_PORT: "8123"
+      CH_URL: http://clickhouse:8123
+      CH_DB: ${CH_DB:-audit}
+      CH_USER: ${CH_USER:-default}
+      CH_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
+      CH_MAX_MEMORY_USAGE: ${CH_MAX_MEMORY_USAGE:-1610612736}
+      CH_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY: ${CH_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY:-536870912}
+      CH_MAX_BYTES_IN_JOIN: ${CH_MAX_BYTES_IN_JOIN:-1073741824}
+      CH_MAX_THREADS: ${CH_MAX_THREADS:-2}
+      QUERY_CACHE_TTL_MS: ${QUERY_CACHE_TTL_MS:-8000}
+      OPS_AGENT_URL: http://ops-agent:8080
+      OPS_AGENT_TOKEN: ${OPS_AGENT_TOKEN:?OPS_AGENT_TOKEN is required}
+      DATA_ROOT: /root/data
+      # The web image runs as uid 1001 and cannot traverse /root inside its
+      # container, so the collector health file is mounted under /app and
+      # addressed explicitly.
+      COLLECTOR_HEALTH_FILE: /app/runtime/collector.health.json
+      # Defaults/fallbacks for the admin settings page (audit_ui.settings
+      # remains authoritative once saved).
+      ZEEK_INTERFACE: ${ZEEK_INTERFACE:-}
+      ZEEK_BPF_FILTER: ${ZEEK_BPF_FILTER:-}
+      ZEEK_ENABLED_LOGS: ${ZEEK_ENABLED_LOGS:-conn,dns,ssl,http,quic}
+      CH_RETENTION_DAYS: ${CH_RETENTION_DAYS:-180}
+      COLLECTOR_POLL_SECONDS: ${COLLECTOR_POLL_SECONDS:-10}
+      OPNSENSE_URL: ${OPNSENSE_URL:?OPNSENSE_URL is required}
+      OPNSENSE_API_KEY: ${OPNSENSE_API_KEY:?OPNSENSE_API_KEY is required}
+      OPNSENSE_API_SECRET: ${OPNSENSE_API_SECRET:?OPNSENSE_API_SECRET is required}
+    ports:
+      - "${WEB_BIND_IP:-10.44.77.9}:${WEB_PORT:-80}:3000"
+    volumes:
+      # Read-only view of collector.health.json for /api/admin/health.
+      - "${DATA_ROOT:-/root/data}/runtime:/app/runtime:ro,z"
+    networks:
+      - core
+      - edge
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/me').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    logging: *default-logging
+
+  ops-agent:
+    build:
+      context: ./ops-agent
+      dockerfile: Dockerfile
+    image: ${OPS_AGENT_IMAGE:-ghcr.io/cxiyuan/portal-nas-ops-agent:latest}
+    container_name: audit-ops-agent
+    restart: unless-stopped
+    mem_limit: ${OPS_AGENT_MEM_LIMIT:-128m}
+    security_opt:
+      - label=disable
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      OPS_AGENT_TOKEN: ${OPS_AGENT_TOKEN:?OPS_AGENT_TOKEN is required}
+      MARIADB_HOST: mariadb
+      MARIADB_PORT: "3306"
+      MARIADB_DATABASE: ${UI_DB_NAME:-audit_ui}
+      MARIADB_USER: ${UI_DB_USER:-audit_ui}
+      MARIADB_PASSWORD: ${UI_DB_PASSWORD:?UI_DB_PASSWORD is required}
+      RADIUS_DB_NAME: ${RADIUS_DB_NAME:-radius}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CH_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
+      CH_DB: ${CH_DB:-audit}
+      RUNTIME_DIR: /root/data/stack/runtime
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-audit}
+      DOCKER_HOST: unix:///var/run/docker.sock
+      ZEEK_CH_HOST: ${ZEEK_CH_HOST:-172.30.240.10}
+      ZEEK_CH_PORT: ${ZEEK_CH_PORT:-8123}
+      CH_RETENTION_DAYS: ${CH_RETENTION_DAYS:-180}
+      ZEEK_INTERFACE: ${ZEEK_INTERFACE:-}
+      ZEEK_BPF_FILTER: ${ZEEK_BPF_FILTER:-}
+      ZEEK_ENABLED_LOGS: ${ZEEK_ENABLED_LOGS:-conn,dns,ssl,http,quic}
+      OPNSENSE_URL: ${OPNSENSE_URL:?OPNSENSE_URL is required}
+      OPNSENSE_API_KEY: ${OPNSENSE_API_KEY:?OPNSENSE_API_KEY is required}
+      OPNSENSE_API_SECRET: ${OPNSENSE_API_SECRET:?OPNSENSE_API_SECRET is required}
+      OPNSENSE_ZONE_ID: ${OPNSENSE_ZONE_ID:-0}
+      COLLECTOR_POLL_SECONDS: ${COLLECTOR_POLL_SECONDS:-10}
+      # Local radtest probe (/health/radius). The secret is generated by
+      # bootstrap-freeradius.sh and must match the nas row 127.0.0.1.
+      RADIUS_PROBE_SECRET: ${RADIUS_PROBE_SECRET:-}
+      RADIUS_LOG_FILE: /host/freeradius-log/radius.log
+      RADIUS_INVALID_WINDOW_SECONDS: ${RADIUS_INVALID_WINDOW_SECONDS:-900}
+    volumes:
+      - "${DATA_ROOT:-/root/data}/stack/runtime:/root/data/stack/runtime:z"
+      # Read-only FreeRADIUS logs for the /health/radius dimension.
+      - "${DATA_ROOT:-/root/data}/volumes/freeradius/log:/host/freeradius-log:ro,z"
+      # Read-only host interfaces for zeek.interface validation.
+      - "/sys/class/net:/host/sys/class/net:ro"
+      # The only container with access to the Docker socket (read-write).
+      - "/var/run/docker.sock:/var/run/docker.sock:z"
+    networks:
+      - core
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+
+networks:
+  core:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.240.0/24
+  edge: {}

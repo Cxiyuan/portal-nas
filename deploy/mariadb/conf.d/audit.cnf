@@ -1,0 +1,11 @@
+# MariaDB settings for the audit stack.
+# FreeRADIUS stores DATETIME values via FROM_UNIXTIME(); pinning the server
+# time zone keeps radacct timestamps aligned with the TZ=Asia/Shanghai
+# containers. Change both TZ and this offset together.
+[mysqld]
+character-set-server = utf8mb4
+collation-server = utf8mb4_unicode_ci
+max_connections = 200
+innodb_buffer_pool_size = 256M
+skip-name-resolve = 1
+default-time-zone = '+08:00'

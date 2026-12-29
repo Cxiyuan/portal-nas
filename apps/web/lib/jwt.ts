@@ -1,0 +1,54 @@
+import { SignJWT, jwtVerify } from "jose";
+
+import type { Role, SessionUser } from "./types";
+
+export const SESSION_COOKIE = "audit_session";
+export const SESSION_MAX_AGE_SECONDS = 8 * 60 * 60;
+const JWT_ISSUER = "audit-web";
+const JWT_AUDIENCE = "audit-web";
+
+function secretKey(): Uint8Array {
+  const secret = process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
+  if (!secret) {
+    throw new Error("AUTH_SECRET is not configured");
+  }
+  return new TextEncoder().encode(secret);
+}
+
+export async function signSessionToken(user: SessionUser): Promise<string> {
+  return new SignJWT({ role: user.role })
+    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+    .setSubject(user.username)
+    .setIssuedAt()
+    .setExpirationTime(Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS)
+    .setIssuer(JWT_ISSUER)
+    .setAudience(JWT_AUDIENCE)
+    .sign(secretKey());
+}
+
+export async function verifySessionToken(
+  token: string,
+): Promise<SessionUser | null> {
+  try {
+    const { payload } = await jwtVerify(token, secretKey(), {
+      algorithms: ["HS256"],
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
+    });
+
+    if (!payload.sub) return null;
+
+    const role: Role | null =
+      payload.role === "admin"
+        ? "admin"
+        : payload.role === "auditor"
+          ? "auditor"
+          : null;
+
+    if (!role) return null;
+
+    return { username: payload.sub, role };
+  } catch {
+    return null;
+  }
+}

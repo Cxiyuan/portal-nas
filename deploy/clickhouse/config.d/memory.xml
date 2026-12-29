@@ -1,0 +1,12 @@
+<clickhouse>
+  <!--
+    Per-query limits (max_memory_usage ~1.5 GiB, one concurrent web query)
+    already bound the workload. Background merges otherwise reserve up to half
+    the server budget (observed ~2.78 GiB), leaving no room for a small web
+    query and causing the OvercommitTracker to return code 241.
+  -->
+  <max_server_memory_usage>6442450944</max_server_memory_usage>
+  <max_server_memory_usage_to_ram_ratio>3.0</max_server_memory_usage_to_ram_ratio>
+  <merges_mutations_memory_usage_soft_limit>536870912</merges_mutations_memory_usage_soft_limit>
+  <merges_mutations_memory_usage_to_ram_ratio>0.1</merges_mutations_memory_usage_to_ram_ratio>
+</clickhouse>

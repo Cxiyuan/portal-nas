@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Audit QA <qa@localhost>
+Date: Mon, 29 Dec 2026 20:00:00 +0800
+Subject: [PATCH] captiveportal: take the last X-Forwarded-For hop as client IP
+
+The captive portal page is proxied through lighttpd, so the MVC request
+always arrives from 127.0.0.1 and the real client is only available in
+X-Forwarded-For. AccessController::getClientIp() returns the whole header,
+which lets any client spoof an arbitrary address by sending its own
+X-Forwarded-For value (lighttpd appends the real peer, so the trustworthy
+address is the last hop).
+
+Use only the last hop and fall back to the peer address when it is not a
+valid IP, so the reported ipAddress cannot be chosen by the client.
+---
+ .../CaptivePortal/Api/AccessController.php    |  9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/opnsense/mvc/app/controllers/OPNsense/CaptivePortal/Api/AccessController.php b/src/opnsense/mvc/app/controllers/OPNsense/CaptivePortal/Api/AccessController.php
+--- a/src/opnsense/mvc/app/controllers/OPNsense/CaptivePortal/Api/AccessController.php
++++ b/src/opnsense/mvc/app/controllers/OPNsense/CaptivePortal/Api/AccessController.php
+@@ -103,7 +103,14 @@
+             explode('.', $this->request->getClientAddress())[0] == '127'
+         ) {
+             // use X-Forwarded-For header to determine real client
+-            return $this->request->getHeader('X-Forwarded-For');
++            /* QA: lighttpd appends the real peer as the last hop. */
++            $chain = explode(',', (string)$this->request->getHeader('X-Forwarded-For'));
++            $candidate = trim((string)end($chain));
++            if (filter_var($candidate, FILTER_VALIDATE_IP) !== false) {
++                return $candidate;
++            }
++
++            return $this->request->getClientAddress();
+         } else {
+             // client accesses the Api directly
+             return $this->request->getClientAddress();
+-- 
+2.39.5
