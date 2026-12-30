@@ -32,6 +32,11 @@ Access-Accept，`auth_sessions` 出现 `192.0.2.25 / 用户A / user`。
   OPNsense `authserver` 的 `radius_secret` 一致（可用 radpostauth 出现
   Access-Accept 复核）。
 
+**2026-12-30 更新：R1 已关闭。** 两侧已统一为 64 hex；`.env` 与
+`radius.nas` 哈希一致，OPNsense `authserver` 的 `radius_secret` 哈希也一致；
+`bootstrap-freeradius.sh` 与 `freeradius -XC` 通过，健康探测账号返回
+Access-Reject。以上 8 字符仅作为故障历史保留。
+
 ## R2（P1）RADIUS 超时导致单点故障放大为门户/管理面整体假死
 
 - 现象：OPNsense `radius_timeout=300`、`retries=3`，

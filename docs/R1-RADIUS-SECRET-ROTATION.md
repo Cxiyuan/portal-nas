@@ -6,8 +6,13 @@
 （`openssl rand -hex 32`）。不把 `validate_shared_secret` 放宽到 8 字符；
 本次故障使用的 8 字符应急值（已脱敏）与 OPNsense root 口令复用，不应保留。
 
-当前 `.env` 与 `radius.nas` 仍是 8 字符应急值，二者一致。在 OPNsense 侧
-可同步修改前，**不要单边修改 CentOS 侧的 secret**，否则门户会立即认证失败。
+当前状态（2026-12-30）：**已完成轮换**。`.env` 与 `radius.nas` 均为 64 hex
+且 sha256 一致；OPNsense `authserver` 的 `radius_secret` 哈希已比对一致，
+`bootstrap-freeradius.sh` 与 `freeradius -XC` 均通过。以下两阶段流程保留，
+供后续定期轮换或迁移使用。
+
+当前 `.env` 与 `radius.nas` 不再是 8 字符应急值。轮换前二者一致；在 OPNsense
+侧未同步修改前，**不要单边修改 CentOS 侧的 secret**，否则门户会立即认证失败。
 
 ## 两阶段轮换（窗口可压到秒级）
 
@@ -110,10 +115,9 @@ PHP
   造成两侧再次不一致。需要重试时用 `--apply` 输入同一个值，或 `--reload`。
 - `.env.bak.<时间戳>` 含旧 secret（权限 600）。验证通过、门户登录恢复后，
   删除旧备份或移出主机；不要长期保留多份。脚本成功后会打印备份路径。
-- `--apply` 的幂等性只能在轮换到 64 hex 之后验证：当前 8 字符应急值会被
-  `validate_shared_secret` 拒绝，这是预期行为。轮换到 64 hex 后，用同一个
-  值连续执行两次 `--apply --no-reload`，再执行 `--reload`，`--check` 的
-  sha256 前 12 位应保持不变。
+- `--apply` 的幂等性已在 64 hex 轮换后验证：同一个值连续执行两次
+  `--apply --no-reload`，再执行 `--reload`，`--check` 的 sha256 前 12 位
+  保持不变。8 字符应急值仍会被 `validate_shared_secret` 拒绝，这是预期行为。
 - 轮换属于运维动作，需要 Owner 批准并在维护窗口执行。
 - 新环境部署时由操作员生成 64 hex secret，并同步写入 OPNsense；迁移包不包含
   `.env` 实际值。

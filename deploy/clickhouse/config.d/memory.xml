@@ -16,8 +16,14 @@
     `docker run` without the environment variable; the ratio is a last-resort
     fallback.
   -->
+  <!--
+    ClickHouse applies the tighter of this cap and the ratio below. Keep the
+    ratio high enough that the generated CH_SERVER_MAX_MEMORY_USAGE (~80% of
+    the cgroup limit) is the binding value; a 0.5 ratio would silently clamp
+    the test host to half of its RAM and make 241s more likely.
+  -->
   <max_server_memory_usage replace="1" from_env="CH_SERVER_MAX_MEMORY_USAGE">2147483648</max_server_memory_usage>
-  <max_server_memory_usage_to_ram_ratio>0.5</max_server_memory_usage_to_ram_ratio>
+  <max_server_memory_usage_to_ram_ratio>0.9</max_server_memory_usage_to_ram_ratio>
   <merges_mutations_memory_usage_soft_limit>536870912</merges_mutations_memory_usage_soft_limit>
   <merges_mutations_memory_usage_to_ram_ratio>0.1</merges_mutations_memory_usage_to_ram_ratio>
 </clickhouse>

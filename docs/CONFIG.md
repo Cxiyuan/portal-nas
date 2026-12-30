@@ -263,9 +263,10 @@ not insert a new `radpostauth` row.
 | 6g（正式 12 GB） | 5153960755 字节（约 4.8 GiB） |
 
 直接 `docker compose up` 而未设置该变量时，compose 使用保守默认值
-2147483648（2 GiB，低于 2560m 测试 cgroup）。**进程级上限低于 cgroup 是
-code 241 → HTTP 503 语义成立的前提**：若进程被 cgroup OOM-kill，容器会
-重启，页面看到的是连接失败而不是 503。
+2147483648（2 GiB，低于 2560m 测试 cgroup）。`max_server_memory_usage_to_ram_ratio`
+设为 `0.9`，避免它先于 `CH_SERVER_MAX_MEMORY_USAGE` 把上限压到 cgroup 的一半。
+**进程级上限低于 cgroup 是 code 241 → HTTP 503 语义成立的前提**：若进程被
+cgroup OOM-kill，容器会重启，页面看到的是连接失败而不是 503。
 
 ### 单查询上限与溢写
 
