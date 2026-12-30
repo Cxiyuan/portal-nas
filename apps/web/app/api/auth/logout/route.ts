@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import {
   expiredCookieOptions,
   getSession,
@@ -15,11 +15,14 @@ export async function POST(request: NextRequest) {
   try {
     assertSameOrigin(request);
     const session = await getSession();
-    const response = NextResponse.json({ ok: true });
+    const auditOk = session
+      ? await writeAuditLog(session.username, "auth.logout", {})
+      : true;
+    const response = NextResponse.json(
+      { ok: true },
+      { headers: auditWarningHeaders(auditOk) },
+    );
     response.cookies.set(SESSION_COOKIE, "", expiredCookieOptions());
-    if (session) {
-      await writeAuditLog(session.username, "auth.logout", {});
-    }
     return response;
   } catch (error) {
     return handleRouteError(error);

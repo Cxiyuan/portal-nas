@@ -10,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Target,
   UserRound,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -68,6 +69,7 @@ interface FilterState {
   identity: IdentityFilter;
   account: string;
   ip: string;
+  serverIp: string;
   domain: string;
   q: string;
   order: "asc" | "desc";
@@ -82,6 +84,7 @@ export function EventsView() {
   const initial = useMemo<FilterState>(() => {
     const typeParam = searchParams.get("type");
     const identityParam = searchParams.get("identity");
+    const rangeParam = searchParams.get("range");
     return {
       type: isEventType(typeParam) ? typeParam : "",
       identity:
@@ -90,10 +93,13 @@ export function EventsView() {
           : "",
       account: searchParams.get("account") ?? "",
       ip: searchParams.get("ip") ?? "",
+      serverIp: searchParams.get("serverIp") ?? "",
       domain: searchParams.get("domain") ?? "",
       q: searchParams.get("q") ?? "",
       order: searchParams.get("order") === "asc" ? "asc" : "desc",
-      range: "24h",
+      range:
+        RANGE_OPTIONS.find((option) => option.value === rangeParam)?.value ??
+        "24h",
       from: "",
       to: "",
     };
@@ -119,6 +125,7 @@ export function EventsView() {
         identity: applied.identity || undefined,
         account: applied.account,
         ip: applied.ip,
+        serverIp: applied.serverIp,
         domain: applied.domain,
         q: applied.q,
         order: applied.order,
@@ -149,6 +156,7 @@ export function EventsView() {
       ...draft,
       account: draft.account.trim(),
       ip: draft.ip.trim(),
+      serverIp: draft.serverIp.trim(),
       domain: draft.domain.trim(),
       q: draft.q.trim(),
     });
@@ -161,6 +169,7 @@ export function EventsView() {
       identity: "",
       account: "",
       ip: "",
+      serverIp: "",
       domain: "",
       q: "",
       order: "desc",
@@ -196,6 +205,7 @@ export function EventsView() {
           identity: applied.identity || undefined,
           account: applied.account,
           ip: applied.ip,
+          serverIp: applied.serverIp,
           domain: applied.domain,
           q: applied.q,
           order: applied.order,
@@ -313,7 +323,26 @@ export function EventsView() {
                   />
                 </InputGroup>
               </Field>
-              <Field className="lg:col-span-3">
+              <Field className="lg:col-span-2">
+                <FieldLabel htmlFor="event-server-ip">目标 IP</FieldLabel>
+                <InputGroup>
+                  <InputGroupAddon>
+                    <Target />
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    id="event-server-ip"
+                    placeholder="精确 IP"
+                    value={draft.serverIp}
+                    onChange={(event) =>
+                      setDraft((current) => ({
+                        ...current,
+                        serverIp: event.target.value,
+                      }))
+                    }
+                  />
+                </InputGroup>
+              </Field>
+              <Field className="lg:col-span-2">
                 <FieldLabel htmlFor="event-domain">域名 / 主机</FieldLabel>
                 <InputGroup>
                   <InputGroupAddon>
@@ -332,7 +361,7 @@ export function EventsView() {
                   />
                 </InputGroup>
               </Field>
-              <Field className="lg:col-span-5">
+              <Field className="lg:col-span-4">
                 <FieldLabel htmlFor="event-q">关键词</FieldLabel>
                 <InputGroup>
                   <InputGroupAddon>
@@ -514,7 +543,7 @@ export function EventsView() {
                 emptyState={
                   <EmptyState
                     title="没有匹配的事件"
-                    description="可调整账号、IP、域名、关键词或时间范围后重试。未关联事件可单独筛选。"
+                    description="可调整账号、来源/目标 IP、域名、关键词或时间范围后重试。未关联事件可单独筛选。"
                     icon={Search}
                     className="border-0 p-0 py-10 md:p-0"
                   />

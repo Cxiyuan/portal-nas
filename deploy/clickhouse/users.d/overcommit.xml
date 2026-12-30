@@ -3,8 +3,10 @@
     The stack polls dashboards every few seconds. ClickHouse's overcommit
     tracker otherwise selects a bounded web query for termination when the
     server-wide memory tracker is under pressure, returning HTTP 500 to the
-    UI. Per-query max_memory_usage=512 MiB and max_threads=2 still bound each
-    query; the container mem_limit (3 GiB) remains the hard OOM guard.
+    UI. Per-query max_memory_usage=1.5 GiB and max_threads=2 still bound each
+    query; the server-wide cap is max_server_memory_usage from memory.xml
+    (~80% of the container limit), so a query fails with code 241 instead of
+    the cgroup OOM-killer taking down the server.
   -->
   <profiles>
     <default>

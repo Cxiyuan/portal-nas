@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import { requireAdminSession } from "@/lib/server/auth";
 import {
   assertSameOrigin,
@@ -29,10 +29,13 @@ export async function PUT(request: NextRequest) {
     assertSameOrigin(request);
     const body = settingsUpdateSchema.parse(await readJson(request));
     const items = await updateSettings(body.values);
-    await writeAuditLog(admin.username, "settings.update", {
+    const auditOk = await writeAuditLog(admin.username, "settings.update", {
       keys: Object.keys(body.values),
     });
-    return NextResponse.json({ items });
+    return NextResponse.json(
+      { items },
+      { headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }

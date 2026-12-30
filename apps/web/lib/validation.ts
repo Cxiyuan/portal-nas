@@ -1,6 +1,10 @@
 import { z } from "zod";
 
 import {
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
+} from "@/lib/password-policy";
+import {
   MAX_CONCURRENT_LIMIT,
   MIN_CONCURRENT_LIMIT,
 } from "@/lib/radius-limits";
@@ -56,6 +60,7 @@ export const eventsQuerySchema = z.object({
   ),
   account: optionalText(128),
   ip: optionalText(64),
+  serverIp: optionalText(64),
   domain: optionalText(256),
   q: optionalText(256),
   order: z.preprocess(
@@ -84,7 +89,15 @@ export const accountParamSchema = z.string().min(1).max(128);
 
 export const loginSchema = z.object({
   username: z.string().trim().min(1, "请输入用户名").max(128),
-  password: z.string().min(1, "请输入密码").max(256),
+  password: z.string().min(1, "请输入密码").max(PASSWORD_MAX_LENGTH),
+});
+
+export const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, "请输入当前密码").max(PASSWORD_MAX_LENGTH),
+  newPassword: z
+    .string()
+    .min(PASSWORD_MIN_LENGTH, `新密码至少 ${PASSWORD_MIN_LENGTH} 位`)
+    .max(PASSWORD_MAX_LENGTH, `新密码不能超过 ${PASSWORD_MAX_LENGTH} 位`),
 });
 
 const sessionTimeout = z.number().int().min(0).max(86400);

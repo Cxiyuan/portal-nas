@@ -159,6 +159,20 @@ class Config:
     session_grace_polls: int = 2
     empty_list_grace_seconds: int = 120
     radius_stop_lookback_seconds: int = 86400
+    # Open radacct rows for sessions that are absent from the portal are
+    # closed only after their last accounting write is at least this old.
+    # This is the orphan sweep; portal-confirmed endings close immediately.
+    radacct_reap_grace_seconds: int = 300
+    # Optional explicit NAS IP for the orphan sweep. When OPNSENSE_URL uses a
+    # DNS name, nas_id is not an IP and cannot be compared with NASIPAddress;
+    # set COLLECTOR_RADACCT_REAP_NAS_IP (compose defaults it to OPNSENSE_NAS_IP)
+    # so rows belonging to another NAS are never closed.
+    radacct_reap_nas_ip: str = ""
+    # Alert when active user sessions have no matching radacct rows, or
+    # matched rows have not been updated for this long (Acct-Interim-Interval
+    # is 300s in this stack, so 900s tolerates three missed interims).
+    accounting_stale_seconds: int = 900
+    accounting_alert_polls: int = 6
     asset_refresh_seconds: float = 300.0
     backoff_base_seconds: float = 5.0
     backoff_max_seconds: float = 300.0
@@ -235,6 +249,16 @@ class Config:
             radius_stop_lookback_seconds=_int(
                 env, "COLLECTOR_RADIUS_STOP_LOOKBACK_SECONDS", 86400, minimum=60, maximum=2592000
             ),
+            radacct_reap_grace_seconds=_int(
+                env, "COLLECTOR_RADACCT_REAP_GRACE_SECONDS", 300, minimum=30, maximum=86400
+            ),
+            radacct_reap_nas_ip=_str(env, "COLLECTOR_RADACCT_REAP_NAS_IP", ""),
+            accounting_stale_seconds=_int(
+                env, "COLLECTOR_ACCOUNTING_STALE_SECONDS", 900, minimum=300, maximum=86400
+            ),
+            accounting_alert_polls=_int(
+                env, "COLLECTOR_ACCOUNTING_ALERT_POLLS", 6, minimum=1, maximum=1000
+            ),
             asset_refresh_seconds=_float(
                 env, "COLLECTOR_ASSET_REFRESH_SECONDS", 300.0, minimum=10.0, maximum=86400.0
             ),
@@ -288,4 +312,7 @@ class Config:
             "healthPath": str(self.health_path),
             "sessionGracePolls": self.session_grace_polls,
             "emptyListGraceSeconds": self.empty_list_grace_seconds,
+            "radacctReapGraceSeconds": self.radacct_reap_grace_seconds,
+            "radacctReapNasIp": self.radacct_reap_nas_ip,
+            "accountingStaleSeconds": self.accounting_stale_seconds,
         }

@@ -12,7 +12,11 @@
 #     Packet-Src-IP-Address in the accounting section.
 #  6. Enables the SQL session database (Simultaneous-Use) in default and
 #     inner-tunnel, and patches the SQL authorize queries so each user gets
-#     exactly one effective limit: personal radcheck > group > default 3.
+#     exactly one effective limit: personal radcheck > strictest valid group
+#     (smallest 1-6 across all groups) > default 3.
+#     It also bounds simul_count_query/simul_verify_query to radacct rows
+#     with a Start/Interim write inside the last 2 hours, so permanently
+#     stale open rows cannot lock a user out forever.
 #  7. Starts MariaDB if needed, creates radius/audit_ui users and imports
 #     both schemas idempotently.
 #  8. Widens nas.secret to varchar(128), adds a unique nasname key and
@@ -240,7 +244,7 @@ patch_queries_postauth() {
 patch_simultaneous_use_queries() {
   [ -f "$SQL_QUERIES" ] || die "missing ${SQL_QUERIES}"
 
-  local query_marker="# audit-stack: effective Simultaneous-Use (user > group > default 3)"
+  local query_marker="# audit-stack: effective Simultaneous-Use (user > strictest group > default 3) v2"
   if grep -Fq "$query_marker" "$SQL_QUERIES"; then
     log "effective Simultaneous-Use query already present"
   else
@@ -251,8 +255,9 @@ patch_simultaneous_use_queries() {
       BEGIN { replaced = 0; skipping = 0 }
       /^authorize_check_query[[:space:]]*=[[:space:]]*"\\[[:space:]]*$/ {
         print marker
-        print "# Personal radcheck value wins, then the first group by priority, then 3."
-        print "# Values outside 1-6 are ignored so the console and RADIUS agree."
+        print "# Personal radcheck value wins, then the strictest valid group"
+        print "# value (smallest 1-6 across all groups), then 3. Out-of-range"
+        print "# values are ignored so the console and RADIUS agree."
         print "authorize_check_query = \"\\"
         print "\tSELECT id, username, attribute, value, op \\"
         print "\tFROM ${authcheck_table} \\"
@@ -273,7 +278,8 @@ patch_simultaneous_use_queries() {
         print "\t           WHERE ug.username = " q "%{SQL-User-Name}" q " \\"
         print "\t             AND gc.attribute = " q "Simultaneous-Use" q " \\"
         print "\t             AND gc.value REGEXP " q "^[1-6]$" q " \\"
-        print "\t           ORDER BY ug.priority ASC, gc.id ASC LIMIT 1), \\"
+        print "\t           ORDER BY CAST(gc.value AS UNSIGNED) ASC, gc.id ASC \\"
+        print "\t           LIMIT 1), \\"
         print "\t         " q "3" q ") AS value, \\"
         print "\t       " q ":=" q " AS op\""
         skipping = 1
@@ -324,6 +330,60 @@ patch_simultaneous_use_queries() {
   fi
   chmod --reference="$SQL_QUERIES" "$tmp" 2>/dev/null || chmod 644 "$tmp"
   mv -f "$tmp" "$SQL_QUERIES"
+}
+
+patch_simul_recency_window() {
+  [ -f "$SQL_QUERIES" ] || die "missing ${SQL_QUERIES}"
+
+  local marker="# audit-stack: bound Simultaneous-Use to recent radacct rows"
+  if grep -Fq "$marker" "$SQL_QUERIES"; then
+    log "Simultaneous-Use recency window already present"
+    return 0
+  fi
+
+  # FreeRADIUS counts open radacct rows. An OPNsense restart can leave rows
+  # open without Accounting-Stop; the collector closes them, but this SQL
+  # bound is the last-resort guard. 7200s is far above the 300s
+  # Acct-Interim-Interval and the 3600s default Session-Timeout, and an active
+  # session keeps getting Interim-Update refreshes.
+  log "bounding Simultaneous-Use queries to radacct rows updated within 7200s"
+  local tmp
+  tmp="$(mktemp "${SQL_QUERIES}.XXXXXX")"
+  if ! awk -v marker="$marker" '
+    BEGIN { in_simul = 0; patched = 0; marker_printed = 0 }
+    /^simul_(count|verify)_query[[:space:]]*=/ {
+      if (!marker_printed) {
+        print marker
+        print "# Ignore open rows with no Start/Interim write for 2h. 7200s covers"
+        print "# Acct-Interim-Interval=300 and the 3600s default Session-Timeout."
+        marker_printed = 1
+      }
+      in_simul = 1
+      print
+      next
+    }
+    in_simul {
+      if ($0 ~ /"[[:space:]]*$/) {
+        line = $0
+        sub(/"[[:space:]]*$/, "", line)
+        print line " \\"
+        print "\tAND COALESCE(a.acctupdatetime, a.acctstarttime) > NOW() - INTERVAL 7200 SECOND\""
+        in_simul = 0
+        patched++
+        next
+      }
+      print
+      next
+    }
+    { print }
+    END { if (patched != 2) exit 3 }
+  ' "$SQL_QUERIES" >"$tmp"; then
+    rm -f "$tmp"
+    die "could not add the Simultaneous-Use recency window to ${SQL_QUERIES}"
+  fi
+  chmod --reference="$SQL_QUERIES" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+  mv -f "$tmp" "$SQL_QUERIES"
+  log "Simultaneous-Use recency window added to simul_count_query and simul_verify_query"
 }
 
 enable_site_session_sql() {
@@ -415,6 +475,7 @@ patch_configuration() {
   patch_sql_module
   patch_queries_postauth
   patch_simultaneous_use_queries
+  patch_simul_recency_window
   enable_site_session_sql "$DEFAULT_SITE" "default" 1
   enable_site_session_sql "$INNER_TUNNEL_SITE" "inner-tunnel" 0
   patch_accounting_nas_ip

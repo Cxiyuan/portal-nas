@@ -10,7 +10,7 @@ export const metadata = {
 export default async function LoginPage() {
   const session = await getSession();
   if (session) {
-    redirect("/dashboard");
+    redirect(session.mustChangePassword ? "/change-password" : "/dashboard");
   }
 
   return <LoginForm />;

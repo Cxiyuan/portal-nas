@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import { requireAdminSession } from "@/lib/server/auth";
 import {
   assertSameOrigin,
@@ -30,13 +30,16 @@ export async function PUT(
     );
     const input = radiusUserUpdateSchema.parse(await readJson(request));
     await updateRadiusUser(username, input);
-    await writeAuditLog(admin.username, "radius_user.update", {
+    const auditOk = await writeAuditLog(admin.username, "radius_user.update", {
       username,
       fields: Object.keys(input),
       passwordChanged: input.password !== undefined,
       concurrentLimit: input.concurrentLimit,
     });
-    return NextResponse.json({ ok: true });
+    return NextResponse.json(
+      { ok: true },
+      { headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }
@@ -54,8 +57,13 @@ export async function DELETE(
       decodeRouteParam(rawUsername),
     );
     await deleteRadiusUser(username);
-    await writeAuditLog(admin.username, "radius_user.delete", { username });
-    return NextResponse.json({ ok: true });
+    const auditOk = await writeAuditLog(admin.username, "radius_user.delete", {
+      username,
+    });
+    return NextResponse.json(
+      { ok: true },
+      { headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }

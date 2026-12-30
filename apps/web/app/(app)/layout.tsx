@@ -13,6 +13,11 @@ export default async function AppLayout({
   if (!session) {
     redirect("/login");
   }
+  if (session.mustChangePassword) {
+    // Defence in depth: middleware also redirects, but a direct server render
+    // must never expose the app shell before the default password is rotated.
+    redirect("/change-password");
+  }
 
   return <AppShell user={session}>{children}</AppShell>;
 }

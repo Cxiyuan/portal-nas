@@ -174,16 +174,22 @@ export async function listRadiusUsers(
          JOIN ${GROUP_CHECK_TABLE} gc ON gc.groupname = ug.groupname
         WHERE ug.username IN (${missingInClause})
           AND gc.attribute = ?
-        ORDER BY ug.username ASC, ug.priority ASC, gc.id ASC`,
+        ORDER BY ug.username ASC, gc.id ASC`,
       [...usersWithoutPersonal, SIMULTANEOUS_USE_ATTRIBUTE],
     );
+    // Strictest valid group limit wins: when a user belongs to several
+    // groups, the smallest valid 1-6 value is effective. Out-of-range
+    // legacy values are ignored. This matches the FreeRADIUS
+    // authorize_check_query group subquery; radusergroup.priority is not
+    // used for the concurrency decision.
     for (const row of groupLimitRows) {
-      const username = String(row.username);
-      if (groupLimits.has(username)) continue;
       const limit = parseConcurrentLimit(
         row.value === null ? null : String(row.value),
       );
-      if (limit !== null) {
+      if (limit === null) continue;
+      const username = String(row.username);
+      const current = groupLimits.get(username);
+      if (current === undefined || limit < current) {
         groupLimits.set(username, limit);
       }
     }
@@ -451,6 +457,13 @@ export async function deleteRadiusUser(username: string): Promise<void> {
       throw new HttpError(404, "RADIUS 用户不存在");
     }
 
+    // Remove the group memberships in the same transaction. Without this the
+    // departed user stays in radusergroup and shows up as a phantom member;
+    // group saves would then fail validation until it is removed manually.
+    await connection.execute(
+      `DELETE FROM ${USER_GROUP_TABLE} WHERE username = ?`,
+      [username],
+    );
     await connection.execute(
       `DELETE FROM ${REPLY_TABLE} WHERE username = ?`,
       [username],

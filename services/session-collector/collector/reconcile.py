@@ -21,7 +21,7 @@ import re
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from .models import (
     END_REASON_IP_REMOVED,
@@ -471,6 +471,93 @@ def lookup_radius(
     if stripped != session_id:
         return radius_map.get(stripped)
     return None
+
+
+def select_radacct_close_targets(
+    portal_session_ids: set[str],
+    transitions: Sequence[Transition],
+    radius_map: Mapping[str, RadAcctRecord],
+    *,
+    now: datetime,
+    orphan_grace_seconds: int,
+    nas_match: Optional[Callable[[str], bool]] = None,
+) -> list[tuple[str, str, str]]:
+    """Choose open radacct rows that must be closed for vanished sessions.
+
+    Returns ``(acct_session_id, user_name, nas_ip)`` tuples for
+    :meth:`RadiusClient.close_portal_absent_sessions`. Two sources are merged:
+
+    * an ENDED transition from the reconciler with reason
+      ``session_expired``/``stale_open_session`` (portal confirmed the session
+      is gone) is closed immediately;
+    * an open accounting row absent from the portal whose last
+      Start/Interim write is older than ``orphan_grace_seconds`` is swept.
+      This catches rows created while the collector was down, when there is
+      no ClickHouse state to produce a transition.
+
+    Sessions still present in the portal are never selected. A row with
+    ``stop_ts`` set is already closed and is ignored. ``nas_match`` optionally
+    filters accounting rows to the NAS this collector owns.
+    """
+    targets: dict[str, tuple[str, str, str]] = {}
+
+    def add(session_id: str, user_name: str, nas_ip: str) -> None:
+        if session_id and session_id not in portal_session_ids:
+            targets.setdefault(session_id, (session_id, user_name, nas_ip))
+
+    for transition in transitions:
+        if transition.kind != TRANSITION_ENDED:
+            continue
+        record = transition.record
+        if record.session_id in portal_session_ids:
+            continue
+        if record.end_reason not in (
+            END_REASON_SESSION_EXPIRED,
+            END_REASON_STALE_OPEN,
+        ):
+            continue
+        accounting = lookup_radius(radius_map, record.session_id)
+        if accounting is not None and accounting.stop_ts is not None:
+            continue
+        # Do not close a new episode that reused the same session id after this
+        # portal session ended.
+        if (
+            accounting is not None
+            and accounting.start_ts is not None
+            and record.end_ts is not None
+            and accounting.start_ts > record.end_ts + timedelta(seconds=1)
+        ):
+            continue
+        user_name = accounting.user_name if accounting is not None else record.account
+        nas_ip = accounting.nas_ip if accounting is not None else ""
+        if (
+            accounting is not None
+            and nas_match is not None
+            and not nas_match(nas_ip)
+        ):
+            continue
+        # With no accounting row and no known account there is nothing safe to
+        # match on; the orphan sweep below will use radacct's UserName.
+        if accounting is None and not user_name:
+            continue
+        add(record.session_id, user_name, nas_ip)
+
+    grace = max(0, int(orphan_grace_seconds))
+    for session_id, accounting in radius_map.items():
+        if accounting.stop_ts is not None:
+            continue
+        if session_id in portal_session_ids or session_id in targets:
+            continue
+        last_write = accounting.update_ts or accounting.start_ts
+        if last_write is None:
+            continue
+        if (now - last_write).total_seconds() < grace:
+            continue
+        if nas_match is not None and not nas_match(accounting.nas_ip):
+            continue
+        add(session_id, accounting.user_name, accounting.nas_ip)
+
+    return list(targets.values())
 
 
 def _build_active_record(

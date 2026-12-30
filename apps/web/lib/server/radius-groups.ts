@@ -100,7 +100,13 @@ async function groupExists(
      UNION
      SELECT groupname FROM ${GROUP_REPLY_TABLE} WHERE groupname = ?
      UNION
-     SELECT groupname FROM ${USER_GROUP_TABLE} WHERE groupname = ?
+     SELECT ug.groupname FROM ${USER_GROUP_TABLE} ug
+      WHERE ug.groupname = ?
+        AND ug.username IN (
+          SELECT username FROM ${CHECK_TABLE}
+          UNION
+          SELECT username FROM ${REPLY_TABLE}
+        )
      LIMIT 1`,
     [groupname, groupname, groupname],
   );
@@ -132,11 +138,17 @@ async function fetchGroupDetails(
     if (String(row.attribute) === SIMULTANEOUS_USE_ATTRIBUTE) {
       // Simultaneous-Use is exposed through the dedicated concurrentLimit
       // field. It is never returned as a generic check attribute, so the
-      // console cannot create a second, conflicting row.
-      if (group.concurrentLimit === null) {
-        group.concurrentLimit = parseConcurrentLimit(
-          row.value === null ? null : String(row.value),
-        );
+      // console cannot create a second, conflicting row. Legacy groups with
+      // several rows resolve to the strictest valid 1-6 value, matching
+      // FreeRADIUS and the user-list effective limit.
+      const limit = parseConcurrentLimit(
+        row.value === null ? null : String(row.value),
+      );
+      if (
+        limit !== null &&
+        (group.concurrentLimit === null || limit < group.concurrentLimit)
+      ) {
+        group.concurrentLimit = limit;
       }
       continue;
     }
@@ -156,10 +168,15 @@ async function fetchGroupDetails(
   }
 
   const [memberRows] = await pool.query<RowDataPacket[]>(
-    `SELECT groupname, username
-       FROM ${USER_GROUP_TABLE}
-      WHERE groupname IN (${inClause})
-      ORDER BY groupname ASC, username ASC`,
+    `SELECT ug.groupname, ug.username
+       FROM ${USER_GROUP_TABLE} ug
+      WHERE ug.groupname IN (${inClause})
+        AND ug.username IN (
+          SELECT username FROM ${CHECK_TABLE}
+          UNION
+          SELECT username FROM ${REPLY_TABLE}
+        )
+      ORDER BY ug.groupname ASC, ug.username ASC`,
     groupnames,
   );
   const memberSets = new Map<string, Set<string>>();
@@ -179,11 +196,11 @@ async function fetchGroupDetails(
   return groups;
 }
 
-async function assertMembersExist(
+async function findMissingMembers(
   connection: PoolConnection,
   members: string[],
-): Promise<void> {
-  if (members.length === 0) return;
+): Promise<string[]> {
+  if (members.length === 0) return [];
 
   const inClause = placeholders(members.length);
   const [rows] = await connection.query<RowDataPacket[]>(
@@ -193,10 +210,43 @@ async function assertMembersExist(
     [...members, ...members],
   );
   const found = new Set(rows.map((row) => String(row.username)));
-  const missing = members.filter((member) => !found.has(member));
+  return members.filter((member) => !found.has(member));
+}
+
+async function assertMembersExist(
+  connection: PoolConnection,
+  members: string[],
+): Promise<void> {
+  const missing = await findMissingMembers(connection, members);
   if (missing.length > 0) {
     throw new HttpError(400, "以下成员不是已存在的 RADIUS 用户", missing);
   }
+}
+
+/**
+ * Update path: deleted RADIUS users can leave orphan radusergroup rows.
+ * They must never make a group uneditable, so drop them before validating
+ * and log what was dropped. The subsequent full replace of the group also
+ * removes the stored orphan rows.
+ */
+async function dropMissingMembers(
+  connection: PoolConnection,
+  groupname: string,
+  members: string[],
+): Promise<string[]> {
+  const missing = await findMissingMembers(connection, members);
+  if (missing.length === 0) return members;
+
+  console.warn(
+    "[radius-groups] dropping members that no longer exist",
+    JSON.stringify({
+      groupname,
+      missingCount: missing.length,
+      missing: missing.slice(0, 20),
+    }),
+  );
+  const missingSet = new Set(missing);
+  return members.filter((member) => !missingSet.has(member));
 }
 
 function normalizeMembers(members: string[]): string[] {
@@ -243,13 +293,18 @@ async function readGroupConcurrentLimit(
       ORDER BY id ASC`,
     [groupname, SIMULTANEOUS_USE_ATTRIBUTE],
   );
+  // Strictest valid value wins if legacy/manual rows exist; the rewrite then
+  // stores exactly that one value.
+  let strictest: number | null = null;
   for (const row of rows) {
     const limit = parseConcurrentLimit(
       row.value === null ? null : String(row.value),
     );
-    if (limit !== null) return limit;
+    if (limit !== null && (strictest === null || limit < strictest)) {
+      strictest = limit;
+    }
   }
-  return null;
+  return strictest;
 }
 
 async function insertMembers(
@@ -258,6 +313,9 @@ async function insertMembers(
   members: string[],
 ): Promise<void> {
   for (const username of members) {
+    // priority=1 is kept for FreeRADIUS schema compatibility only. The
+    // Simultaneous-Use decision is "strictest valid group limit wins" and
+    // never consults radusergroup.priority.
     await connection.execute(
       `INSERT INTO ${USER_GROUP_TABLE} (username, groupname, priority)
        VALUES (?, ?, 1)`,
@@ -318,8 +376,13 @@ export async function listRadiusGroups(
          SELECT groupname FROM ${GROUP_REPLY_TABLE}
           WHERE groupname LIKE ? ESCAPE '!'
          UNION
-         SELECT groupname FROM ${USER_GROUP_TABLE}
-          WHERE groupname LIKE ? ESCAPE '!'`;
+         SELECT ug.groupname FROM ${USER_GROUP_TABLE} ug
+          WHERE ug.groupname LIKE ? ESCAPE '!'
+            AND ug.username IN (
+              SELECT username FROM ${CHECK_TABLE}
+              UNION
+              SELECT username FROM ${REPLY_TABLE}
+            )`;
 
   const [totalRows] = await pool.query<RowDataPacket[]>(
     `SELECT COUNT(*) AS total FROM (${nameSource}) g`,
@@ -356,7 +419,13 @@ export async function getRadiusGroup(
      UNION
      SELECT groupname FROM ${GROUP_REPLY_TABLE} WHERE groupname = ?
      UNION
-     SELECT groupname FROM ${USER_GROUP_TABLE} WHERE groupname = ?
+     SELECT ug.groupname FROM ${USER_GROUP_TABLE} ug
+      WHERE ug.groupname = ?
+        AND ug.username IN (
+          SELECT username FROM ${CHECK_TABLE}
+          UNION
+          SELECT username FROM ${REPLY_TABLE}
+        )
      LIMIT 1`,
     [groupname, groupname, groupname],
   );
@@ -398,6 +467,13 @@ export async function createRadiusGroup(
     if (await groupExists(connection, input.groupname)) {
       throw new HttpError(409, "该用户组已存在");
     }
+    // groupExists() ignores memberships whose user row is gone. Any rows left
+    // under this name are such orphans; clear them so a re-created group does
+    // not silently inherit them.
+    await connection.execute(
+      `DELETE FROM ${USER_GROUP_TABLE} WHERE groupname = ?`,
+      [input.groupname],
+    );
     await assertMembersExist(connection, members);
 
     await insertAttributes(
@@ -443,7 +519,7 @@ export async function updateRadiusGroup(
   groupname: string,
   input: RadiusGroupUpdateInput,
 ): Promise<void> {
-  const members = normalizeMembers(input.members);
+  const requestedMembers = normalizeMembers(input.members);
   const pool = getPool();
   const connection = await pool.getConnection();
   let started = false;
@@ -457,6 +533,15 @@ export async function updateRadiusGroup(
     if (!(await groupExists(connection, groupname))) {
       throw new HttpError(404, "用户组不存在");
     }
+
+    // Deleted users may still be referenced by a stale editor payload. Drop
+    // them instead of rejecting the whole save; the full replace below also
+    // clears any orphan radusergroup rows stored for this group.
+    const members = await dropMissingMembers(
+      connection,
+      groupname,
+      requestedMembers,
+    );
 
     // Omitting concurrentLimit keeps the stored value; null removes it.
     const concurrentLimit =
@@ -475,10 +560,14 @@ export async function updateRadiusGroup(
       replyAttributeCount === 0 &&
       concurrentLimit === null
     ) {
-      throw new HttpError(400, "用户组至少需要一个成员或一条属性");
+      throw new HttpError(
+        400,
+        requestedMembers.length > 0
+          ? "用户组已没有有效成员或属性；已自动忽略已删除的 RADIUS 用户，请添加成员或属性后再保存"
+          : "用户组至少需要一个成员或一条属性",
+      );
     }
 
-    await assertMembersExist(connection, members);
     await replaceGroupRows(
       connection,
       groupname,

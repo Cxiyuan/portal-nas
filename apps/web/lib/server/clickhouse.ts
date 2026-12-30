@@ -54,6 +54,16 @@ export function getClickHouse(): AppClickHouseClient {
 export type ClickHouseParams = Record<string, string | number>;
 export type ClickHouseSettings = Record<string, string | number>;
 
+export interface ChQueryOptions {
+  /**
+   * Skip the process-wide web query slot. Only for tiny probes (SELECT 1)
+   * whose result says nothing about query cost; heavy dashboard/events
+   * queries must stay queued so the ClickHouse memory budget is not
+   * overcommitted again (R4 / code 241).
+   */
+  skipQueue?: boolean;
+}
+
 const MAX_MEMORY_USAGE =
   process.env.CH_MAX_MEMORY_USAGE?.trim() || "1610612736"; // 1.5 GiB
 const MAX_GROUP_BY =
@@ -92,8 +102,10 @@ export async function chJson<T>(
   query: string,
   params?: ClickHouseParams,
   settings?: ClickHouseSettings,
+  options: ChQueryOptions = {},
 ): Promise<T[]> {
-  await acquireQuerySlot();
+  const queued = options.skipQueue !== true;
+  if (queued) await acquireQuerySlot();
   try {
     const result = await getClickHouse().query({
       query,
@@ -118,6 +130,6 @@ export async function chJson<T>(
     });
     return await result.json<T>();
   } finally {
-    releaseQuerySlot();
+    if (queued) releaseQuerySlot();
   }
 }

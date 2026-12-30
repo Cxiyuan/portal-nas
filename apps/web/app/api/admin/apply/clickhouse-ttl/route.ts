@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import { requireAdminSession } from "@/lib/server/auth";
 import { assertSameOrigin, handleRouteError } from "@/lib/server/http";
 import { callOpsAgentApply } from "@/lib/server/ops-agent";
@@ -13,13 +13,16 @@ export async function POST(request: NextRequest) {
     const admin = await requireAdminSession();
     assertSameOrigin(request);
     const result = await callOpsAgentApply("clickhouse-ttl");
-    await writeAuditLog(admin.username, "ops.apply_clickhouse_ttl", {
+    const auditOk = await writeAuditLog(admin.username, "ops.apply_clickhouse_ttl", {
       service: result.service,
       appliedAt: result.appliedAt,
       retentionDays: result.retentionDays,
       tables: result.tables,
     });
-    return NextResponse.json(result);
+    return NextResponse.json(
+      result,
+      { headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }

@@ -13,6 +13,13 @@ interface TopTargetListProps {
   icon: LucideIcon;
   emptyTitle: string;
   emptyDescription: string;
+  /**
+   * Which events filter the card drills into: `domain` for host/SNI, or
+   * `serverIp` for the Top IP card (the events view now exposes server_ip).
+   */
+  filterParam: "domain" | "serverIp";
+  /** Dashboard range carried into the events page, e.g. 24h. */
+  range?: string;
   barClassName?: string;
 }
 
@@ -22,6 +29,8 @@ export function TopTargetList({
   icon: Icon,
   emptyTitle,
   emptyDescription,
+  filterParam,
+  range,
   barClassName = "bg-primary",
 }: TopTargetListProps) {
   if (items.length === 0) {
@@ -35,12 +44,18 @@ export function TopTargetList({
     );
   }
 
+  const hrefFor = (label: string): string => {
+    const params = new URLSearchParams({ [filterParam]: label });
+    if (range) params.set("range", range);
+    return `/events?${params.toString()}`;
+  };
+
   return (
     <div className="flex flex-col gap-3">
       {items.map((item, index) => (
         <Link
           key={item.label}
-          href={`/events?domain=${encodeURIComponent(item.label)}`}
+          href={hrefFor(item.label)}
           className="group flex flex-col gap-2 rounded-lg p-2 transition-colors hover:bg-accent"
         >
           <div className="flex items-center justify-between gap-3">

@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 
 import { compare, hash } from "bcryptjs";
-import type { RowDataPacket } from "mysql2";
+import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import { cookies } from "next/headers";
 
 import {
@@ -9,6 +9,10 @@ import {
   SESSION_MAX_AGE_SECONDS,
   verifySessionToken,
 } from "../jwt";
+import {
+  isDefaultPassword,
+  passwordPolicyErrors,
+} from "../password-policy";
 import type { Role, SessionUser } from "../types";
 import { HttpError } from "./http";
 import { getPool, uiTable } from "./mariadb";
@@ -29,10 +33,25 @@ export const getSession = async (): Promise<SessionUser | null> => {
   return verifySessionToken(token);
 };
 
-export async function requireSession(): Promise<SessionUser> {
+export interface RequireSessionOptions {
+  /**
+   * The change-password endpoint itself must stay reachable for a session
+   * that is still using the bootstrap default password.
+   */
+  allowMustChangePassword?: boolean;
+}
+
+export async function requireSession(
+  options: RequireSessionOptions = {},
+): Promise<SessionUser> {
   const session = await getSession();
   if (!session) {
     throw new HttpError(401, "登录已过期，请重新登录");
+  }
+  if (session.mustChangePassword && !options.allowMustChangePassword) {
+    throw new HttpError(403, "请先修改默认密码后再继续操作", [
+      "当前账号仍在使用默认密码，请前往“修改密码”页面设置新密码",
+    ]);
   }
   return session;
 }
@@ -135,7 +154,60 @@ export async function authenticate(
     throw new HttpError(401, "用户名或密码错误");
   }
 
-  return { username: user.username, role: user.role };
+  // The DB row is authoritative, but existing deployments can have an admin
+  // row seeded from the sample env with admin123 and no extra column. Flag it
+  // whenever the password just used is the documented bootstrap default.
+  const mustChangePassword = isDefaultPassword(password);
+
+  return {
+    username: user.username,
+    role: user.role,
+    ...(mustChangePassword ? { mustChangePassword: true } : {}),
+  };
+}
+
+/**
+ * Rotate a user's password. The caller must already hold an authenticated
+ * session for `username`; this function re-checks the current password so a
+ * stolen cookie alone cannot change it.
+ */
+export async function changePassword(
+  username: string,
+  currentPassword: string,
+  newPassword: string,
+): Promise<void> {
+  const user = await findUser(username);
+  if (!user || !user.enabled) {
+    throw new HttpError(401, "登录已过期，请重新登录");
+  }
+
+  const currentValid = await compare(currentPassword, user.password_hash);
+  if (!currentValid) {
+    throw new HttpError(400, "当前密码不正确");
+  }
+
+  if (currentPassword === newPassword) {
+    throw new HttpError(400, "新密码不能与当前密码相同");
+  }
+
+  const policyErrors = passwordPolicyErrors(newPassword, user.username);
+  if (policyErrors.length > 0) {
+    throw new HttpError(400, "新密码不符合安全要求", policyErrors);
+  }
+
+  const nextHash = await hash(newPassword, 10);
+  // Compare-and-swap on the old hash: if another session rotated the password
+  // between our read and write, fail instead of silently clobbering it.
+  const [result] = await getPool().execute<ResultSetHeader>(
+    `UPDATE ${uiTable("users")}
+        SET password_hash = ?
+      WHERE username = ?
+        AND password_hash = ?`,
+    [nextHash, user.username, user.password_hash],
+  );
+  if (result.affectedRows !== 1) {
+    throw new HttpError(409, "密码已被其他会话修改，请重新登录");
+  }
 }
 
 export function sessionCookieOptions() {

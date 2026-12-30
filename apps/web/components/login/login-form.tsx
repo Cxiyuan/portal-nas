@@ -38,11 +38,13 @@ export function LoginForm() {
     setError(null);
     setLoading(true);
     try {
-      await apiFetch<LoginResponse>("/api/auth/login", {
+      const { user } = await apiFetch<LoginResponse>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({ username: username.trim(), password }),
       });
-      router.replace("/dashboard");
+      router.replace(
+        user.mustChangePassword ? "/change-password" : "/dashboard",
+      );
       router.refresh();
     } catch (requestError) {
       setError(

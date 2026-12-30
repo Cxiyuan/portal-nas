@@ -1,5 +1,14 @@
 -- MariaDB schema for the web application (database: audit_ui).
 -- FreeRADIUS tables live in the separate `radius` database.
+--
+-- deploy/scripts/deploy.sh re-applies this file on EVERY deploy (including
+-- upgrades of an existing volume). Keep it idempotent:
+--   * new tables: CREATE TABLE IF NOT EXISTS
+--   * new columns on existing tables (MariaDB 10.11):
+--       ALTER TABLE <table> ADD COLUMN IF NOT EXISTS <col> ...;
+--   * new indexes: create them conditionally via information_schema or use
+--     a CREATE INDEX IF NOT EXISTS-compatible construction.
+-- Never add a destructive statement here.
 
 CREATE DATABASE IF NOT EXISTS audit_ui CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE audit_ui;

@@ -18,6 +18,17 @@ const collectorHealthFileSchema = z
     openSessions: z.number().optional(),
     suspectClientIps: z.number().optional(),
     multiClientIpSessions: z.number().optional(),
+    accounting: z
+      .object({
+        ok: z.boolean().nullish(),
+        activeSessions: z.number().optional(),
+        matchedSessions: z.number().optional(),
+        openRadacctRows: z.number().optional(),
+        lastWriteAt: z.string().nullish(),
+        staleAfterSeconds: z.number().optional(),
+        detail: z.string().optional(),
+      })
+      .optional(),
   })
   .passthrough();
 
@@ -35,7 +46,10 @@ function errorMessage(error: unknown): string {
 async function checkClickHouse(): Promise<HealthCheck> {
   const started = Date.now();
   try {
-    await chJson("SELECT 1 AS ok");
+    // Tiny liveness probe: bypass the web query slot so the health page
+    // cannot sit behind a heavy events/overview query. Heavy queries keep
+    // using the global slot and the per-query memory caps.
+    await chJson("SELECT 1 AS ok", undefined, undefined, { skipQueue: true });
     return { ok: true, latencyMs: Date.now() - started };
   } catch (error) {
     return {
@@ -66,6 +80,9 @@ async function checkZeek(): Promise<HealthCheck> {
     const rows = await chJson<{ last_ms: string | number | null }>(
       `SELECT toUnixTimestamp64Milli(max(ts)) AS last_ms
          FROM ${chTable("events")}`,
+      undefined,
+      undefined,
+      { skipQueue: true },
     );
     const lastMs = rows[0]?.last_ms;
     const lastMsNumber =
@@ -121,21 +138,33 @@ async function checkCollector(): Promise<HealthCheck> {
     const freshMs = freshAt ? Date.parse(freshAt) : Number.NaN;
     const fresh =
       Number.isFinite(freshMs) && Date.now() - freshMs <= freshAfter;
-    const healthy = parsed.ok === true && fresh;
+    const accounting = parsed.accounting;
+    const accountingFailed = accounting?.ok === false;
+    const healthy = parsed.ok === true && fresh && !accountingFailed;
     return {
       ok: healthy,
       lastPollAt: isoOrNull(parsed.lastPollAt ?? parsed.updatedAt),
       openSessions: parsed.activeSessions ?? parsed.openSessions,
       suspectClientIps: parsed.suspectClientIps,
       multiClientIpSessions: parsed.multiClientIpSessions,
+      accountingOk: accounting?.ok ?? null,
+      accountingLastWriteAt: isoOrNull(accounting?.lastWriteAt),
+      accountingOpenRows: accounting?.openRadacctRows,
+      accountingMatchedSessions: accounting?.matchedSessions,
+      accountingActiveSessions: accounting?.activeSessions,
+      accountingDetail: accounting?.detail,
       source: "health_file",
       detail: healthy
-        ? "采集器健康文件有效"
-        : parsed.ok !== true
-          ? "采集器报告异常"
-          : !freshAt
-            ? "采集器健康文件缺少更新时间"
-            : "采集器健康文件已过期",
+        ? accounting?.detail
+          ? `采集器健康文件有效；${accounting.detail}`
+          : "采集器健康文件有效"
+        : accountingFailed
+          ? (accounting?.detail ?? "radacct accounting 异常")
+          : parsed.ok !== true
+            ? "采集器报告异常"
+            : !freshAt
+              ? "采集器健康文件缺少更新时间"
+              : "采集器健康文件已过期",
     };
   } catch {
     // The web container may not mount /root/data; fall back to inference.
@@ -150,6 +179,9 @@ async function checkCollector(): Promise<HealthCheck> {
           countIf(end_ts IS NULL) AS open_sessions,
           max(updated_ms) AS last_ms
          FROM ${chTable("auth_sessions")} FINAL`,
+      undefined,
+      undefined,
+      { skipQueue: true },
     );
 
     const openSessions = Number(rows[0]?.open_sessions ?? 0);

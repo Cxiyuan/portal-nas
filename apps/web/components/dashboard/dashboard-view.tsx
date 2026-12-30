@@ -224,7 +224,7 @@ export function DashboardView() {
                 <div className="flex flex-col gap-1.5">
                   <CardTitle className="text-base">Top 域名</CardTitle>
                   <CardDescription>
-                    成功 HTTP Host 与 TLS/QUIC SNI（不含 DNS 查询）
+                    成功 HTTP Host 与 TLS/QUIC SNI（不含 DNS 查询，点击查看事件）
                   </CardDescription>
                 </div>
                 <Globe2 className="size-4 text-muted-foreground" />
@@ -237,6 +237,8 @@ export function DashboardView() {
                   }))}
                   maxCount={maxDomainCount}
                   icon={Globe2}
+                  filterParam="domain"
+                  range={range}
                   emptyTitle="暂无成功域名"
                   emptyDescription="所选时间范围内没有成功建立连接的 HTTP/TLS/QUIC 域名。"
                 />
@@ -248,7 +250,7 @@ export function DashboardView() {
                 <div className="flex flex-col gap-1.5">
                   <CardTitle className="text-base">Top IP</CardTitle>
                   <CardDescription>
-                    成功 HTTP/TLS/QUIC 连接的目标 IP
+                    成功 HTTP/TLS/QUIC 连接的目标 IP（点击查看事件）
                   </CardDescription>
                 </div>
                 <Network className="size-4 text-muted-foreground" />
@@ -261,6 +263,8 @@ export function DashboardView() {
                   }))}
                   maxCount={maxIpCount}
                   icon={Network}
+                  filterParam="serverIp"
+                  range={range}
                   emptyTitle="暂无成功 IP"
                   emptyDescription="所选时间范围内没有成功建立连接的 HTTP/TLS/QUIC 目标 IP。"
                   barClassName="bg-chart-2"

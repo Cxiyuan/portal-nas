@@ -42,7 +42,7 @@ Required:
 | `OPNSENSE_API_KEY` | API key (Basic auth username) |
 | `OPNSENSE_API_SECRET` | API secret (Basic auth password) |
 | `MARIADB_HOST` | MariaDB host |
-| `MARIADB_USER` | user with `SELECT` on `radius.radacct` and `audit_ui.assets` |
+| `MARIADB_USER` | user with `SELECT, UPDATE` on `radius.radacct` and `SELECT` on `audit_ui.assets` (UPDATE is used only to close portal-absent open rows; `AcctStopTime IS NULL` is always required) |
 | `CH_HOST` | ClickHouse host |
 
 Defaults:
@@ -71,6 +71,10 @@ Optional tuning (all prefixed `COLLECTOR_`):
 | `COLLECTOR_SESSION_GRACE_POLLS` | `2` (absent successful polls before closing a session) |
 | `COLLECTOR_EMPTY_LIST_GRACE_SECONDS` | `120` (a successful but empty portal list is not authoritative until this window expires) |
 | `COLLECTOR_RADIUS_STOP_LOOKBACK_SECONDS` | `86400` (recent stopped accounting rows kept for cause/end time) |
+| `COLLECTOR_RADACCT_REAP_GRACE_SECONDS` | `300` (close an open `radacct` row missing from the portal only after its last Start/Interim write is this old; portal-confirmed endings close immediately) |
+| `COLLECTOR_RADACCT_REAP_NAS_IP` | `OPNSENSE_NAS_IP` from compose (only close rows whose `NASIPAddress` matches; needed when `OPNSENSE_URL` is a DNS name) |
+| `COLLECTOR_ACCOUNTING_STALE_SECONDS` | `900` (alert if active user sessions' radacct rows have not been written for this long; keep above `Acct-Interim-Interval=300`) |
+| `COLLECTOR_ACCOUNTING_ALERT_POLLS` | `6` (consecutive polls with active sessions and zero matching radacct rows before alerting) |
 | `COLLECTOR_ASSET_REFRESH_SECONDS` | `300` |
 | `COLLECTOR_BACKOFF_BASE_SECONDS` / `..._MAX_SECONDS` | `5` / `300` |
 | `COLLECTOR_FLUSH_BATCH_SIZE` | `500` rows per insert |
@@ -185,7 +189,17 @@ Each successful poll:
    - a new interval is only treated as a fresh episode when its `startTime` is
      later than the previously recorded `end_ts` (guards against session-id
      reuse edge cases).
-4. Flush pending rows to ClickHouse in one insert. Pending rows are keyed by
+4. Close `radacct` rows for sessions that are gone from the portal:
+   - a `session_expired` / `stale_open_session` ending whose session id is not
+     in the portal closes the matching open row immediately;
+   - an orphan sweep closes open rows absent from the portal whose last
+     Start/Interim write is older than `COLLECTOR_RADACCT_REAP_GRACE_SECONDS`;
+   - every UPDATE requires `AcctStopTime IS NULL` and uses the accounting
+     `UserName`/`NASIPAddress` when known, and rows from another NAS are
+     skipped. RADIUS-stopped rows and sessions still listed by the portal are
+     never touched. This keeps FreeRADIUS `Simultaneous-Use` from counting
+     permanently stale open rows.
+5. Flush pending rows to ClickHouse in one insert. Pending rows are keyed by
    `(client_ip, session_id)` and coalesced to the latest version, so a long
    ClickHouse outage costs memory proportional to changed keys, not polls.
    Rows are stamped only when actually flushed, after ClickHouse state seeding.
@@ -268,6 +282,11 @@ Atomic JSON at `/root/data/runtime/collector.health.json` (derived from
   "opnsense": {"ok": true, "lastSuccessAt": "...", "lastError": null, "consecutiveFailures": 0, "nextRetryAt": null},
   "mariadb": {"ok": true, "...": "..."},
   "clickhouse": {"ok": true, "...": "..."},
+  "accounting": {
+    "ok": true, "activeSessions": 11, "matchedSessions": 10,
+    "openRadacctRows": 10, "lastWriteAt": "2026-12-29T01:23:30.000Z",
+    "staleAfterSeconds": 900, "detail": "radacct Start/Interim 写入正常"
+  },
   "assets": {
     "ok": true, "assetsLoaded": 4, "loadedAt": "...",
     "deviceSessions": 3, "mappedDeviceSessions": 2, "unmappedDeviceSessions": 1,
@@ -279,8 +298,10 @@ Atomic JSON at `/root/data/runtime/collector.health.json` (derived from
 ```
 
 `ok` is true when the last OPNsense poll is fresh (≤ max(60s, 3×poll)),
-OPNsense is healthy, and ClickHouse is healthy. MariaDB degradation is visible
-in its own block (portal-only rows can still be collected) and in `errors`.
+OPNsense is healthy, ClickHouse is healthy, and the accounting check is not
+false. MariaDB degradation is visible in its own block (portal-only rows can
+still be collected) and in `errors`; an accounting failure also turns `ok`
+false so the web health page flags Simultaneous-Use running without radacct.
 The last 10 errors are retained; each failure also increments the source's
 `consecutiveFailures` and sets `nextRetryAt`.
 
@@ -354,7 +375,10 @@ Expected: all tests pass (`OK`).
 | Timeout / network error | Backoff; no session is ended while the API is unknown |
 | 200 with invalid JSON / unexpected shape | Payload error, no reconcile, no mass-ending |
 | Valid empty session list | After grace polls, all sessions end (`session_expired`); they reopen if they reappear |
-| MariaDB down | Portal rows still written; health `mariadb.ok=false`; cached accounting kept; ends without RADIUS cause; backoff |
+| MariaDB down | Portal rows still written; health `mariadb.ok=false`; cached accounting kept; ends without RADIUS cause; backoff; radacct reap skipped until MariaDB recovers |
+| MariaDB accepts SELECT but rejects UPDATE `radacct` | `radacct_reap_failed` warning; Close is retried on later polls; health accounting stays based on reads |
+| Accounting never writes | After `COLLECTOR_ACCOUNTING_ALERT_POLLS` polls with online user sessions and no matching radacct row, health `accounting.ok=false` and collector `ok=false` (MAC/device-only sessions do not trigger this) |
+| Open radacct row missing from portal | Closed immediately for a confirmed portal ending, or by the orphan sweep after `COLLECTOR_RADACCT_REAP_GRACE_SECONDS`; `AcctStopTime IS NULL` and username/NAS guards always apply |
 | MariaDB local timezone | Detected per query via `TIMESTAMPDIFF`; stop times converted to UTC and clamped |
 | `audit_ui.assets` missing/denied | `asset_refresh_failed`; asset mapping unavailable; session rows unaffected |
 | ClickHouse down | Rows queued in memory (latest per key, cap 20k), INSERT retried with backoff; no crash |

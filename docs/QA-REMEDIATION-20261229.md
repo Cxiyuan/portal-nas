@@ -181,6 +181,11 @@ Access-Accept，`auth_sessions` 出现 `192.0.2.25 / 用户A / user`。
   用 `CH_MAX_MEMORY_USAGE=1024` 实测返回 503 中文提示。
 - 压测（3 并发 × 6 轮 × 10 秒 events/overview）：0 次 5xx，
   压测窗口 `exception_code=241` 计数 0。
+- 2026-12-30（F10）：events 分页 `total` 在无 `account`/`identity` 时改为
+  直接对 `audit.events` 做 `count()`，不再做全范围 ASOF join；有会话过滤
+  时仍使用时间窗 join，但只投影 `account`。**10 分钟 × 3 并发验收压测仍
+  未执行**，统一部署阶段仍需按上面的验收口径复测；详见 `docs/CONFIG.md`
+  的 R4 章节。
 
 ## 附带建议（非本次三项，登记备查）
 

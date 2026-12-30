@@ -19,6 +19,8 @@ export interface EventFilters {
   type?: EventType;
   account?: string;
   ip?: string;
+  /** Destination (server) IP of the connection, e.g. from Top IP. */
+  serverIp?: string;
   domain?: string;
   q?: string;
   identity?: "mapped" | "unmapped";
@@ -30,6 +32,7 @@ interface RawEventRow {
   account: string;
   principal_type: string;
   client_ip: string;
+  server_ip: string;
   host: string;
   target: string;
   detail: string;
@@ -55,15 +58,14 @@ function sessionsSource(filters: EventFilters): string {
             WHERE ${conditions.join(" AND ")})`;
 }
 
-function buildBase(
+/**
+ * Pushdown predicates shared by the item, page and count queries. Keeping
+ * them in one place guarantees the total count and the page agree.
+ */
+function eventFilterConditions(
   filters: EventFilters,
-  mode: "full" | "agg" = "full",
-): BaseEventQuery {
-  const params: ClickHouseParams = {
-    from: filters.fromSql,
-    to: filters.toSql,
-  };
-
+  params: ClickHouseParams,
+): string[] {
   const conditions = [
     "e.ts >= toDateTime64({from:String}, 3, 'UTC')",
     "e.ts < toDateTime64({to:String}, 3, 'UTC')",
@@ -76,6 +78,10 @@ function buildBase(
   if (filters.ip) {
     conditions.push("e.client_ip = {ip:String}");
     params.ip = filters.ip;
+  }
+  if (filters.serverIp) {
+    conditions.push("e.server_ip = {serverIp:String}");
+    params.serverIp = filters.serverIp;
   }
   if (filters.domain) {
     conditions.push("positionCaseInsensitive(e.host, {domain:String}) > 0");
@@ -95,6 +101,19 @@ function buildBase(
     );
     params.account = filters.account;
   }
+  return conditions;
+}
+
+function buildBase(
+  filters: EventFilters,
+  mode: "full" | "agg" = "full",
+): BaseEventQuery {
+  const params: ClickHouseParams = {
+    from: filters.fromSql,
+    to: filters.toSql,
+  };
+
+  const conditions = eventFilterConditions(filters, params);
 
   const active =
     "s.session_id != '' AND (s.end_ts IS NULL OR e.ts < s.end_ts)";
@@ -107,6 +126,7 @@ function buildBase(
       if(${active}, s.account, '') AS account,
       if(${active}, s.principal_type, '') AS principal_type,
       e.client_ip AS client_ip,
+      e.server_ip AS server_ip,
       e.host AS host,
       e.success AS success`
       : `toUnixTimestamp64Milli(e.ts) AS ts_ms,
@@ -115,6 +135,7 @@ function buildBase(
       if(${active}, s.account, '') AS account,
       if(${active}, s.principal_type, '') AS principal_type,
       e.client_ip AS client_ip,
+      e.server_ip AS server_ip,
       e.host AS host,
       e.target AS target,
       e.detail AS detail,
@@ -153,29 +174,7 @@ function buildPageBase(filters: EventFilters): BaseEventQuery {
     from: filters.fromSql,
     to: filters.toSql,
   };
-
-  const conditions = [
-    "e.ts >= toDateTime64({from:String}, 3, 'UTC')",
-    "e.ts < toDateTime64({to:String}, 3, 'UTC')",
-  ];
-  if (filters.type) {
-    conditions.push("e.event_type = {eventType:String}");
-    params.eventType = filters.type;
-  }
-  if (filters.ip) {
-    conditions.push("e.client_ip = {ip:String}");
-    params.ip = filters.ip;
-  }
-  if (filters.domain) {
-    conditions.push("positionCaseInsensitive(e.host, {domain:String}) > 0");
-    params.domain = filters.domain;
-  }
-  if (filters.q) {
-    conditions.push(
-      "positionCaseInsensitive(concat(e.host, ' ', e.target, ' ', e.detail), {q:String}) > 0",
-    );
-    params.q = filters.q;
-  }
+  const conditions = eventFilterConditions(filters, params);
 
   return {
     params,
@@ -186,6 +185,7 @@ function buildPageBase(filters: EventFilters): BaseEventQuery {
         e.ts AS ts,
         e.event_type AS event_type,
         e.client_ip AS client_ip,
+        e.server_ip AS server_ip,
         e.host AS host,
         e.target AS target,
         e.detail AS detail,
@@ -213,6 +213,7 @@ function mapRow(row: RawEventRow): EventItem {
     identityStatus: account ? "mapped" : "unmapped",
     principalType: principalType || null,
     ip: row.client_ip,
+    serverIp: row.server_ip ?? "",
     host: row.host,
     target: row.target,
     detail: row.detail,
@@ -241,9 +242,9 @@ async function queryItems(
       `SELECT p.ts_ms, p.event_type,
               if(s.session_id != '' AND (s.end_ts IS NULL OR p.ts < s.end_ts), s.account, '') AS account,
               if(s.session_id != '' AND (s.end_ts IS NULL OR p.ts < s.end_ts), s.principal_type, '') AS principal_type,
-              p.client_ip, p.host, p.target, p.detail, p.uid, p.community_id
+              p.client_ip, p.server_ip, p.host, p.target, p.detail, p.uid, p.community_id
          FROM (
-           SELECT ts_ms, ts, event_type, client_ip, host, target, detail, uid,
+           SELECT ts_ms, ts, event_type, client_ip, server_ip, host, target, detail, uid,
                   community_id
              FROM (${page.sql}) e
             ORDER BY ts ${direction}, uid ${direction}, event_type ${direction}
@@ -260,7 +261,7 @@ async function queryItems(
 
   const rows = await chJson<RawEventRow>(
     `SELECT ts_ms, event_type, account, principal_type, client_ip,
-            host, target, detail, uid, community_id
+            server_ip, host, target, detail, uid, community_id
        FROM (${base.sql}) t
        ${base.outerWhere}
       ORDER BY ts_ms ${direction}, uid ${direction}, event_type ${direction}
@@ -286,6 +287,59 @@ export async function searchEvents(
   );
 }
 
+/**
+ * Total count for the events pagination.
+ *
+ * The common events view (no account/identity filter) counts the event table
+ * directly: no ASOF join, only the time/type/IP/domain/q predicates that
+ * ClickHouse can push down. An account or identity filter still needs the
+ * session window, but the count query projects no payload columns, so it
+ * reads far less than the old range-wide aggregate join.
+ */
+async function computeEventTotal(filters: EventFilters): Promise<number> {
+  const params: ClickHouseParams = {
+    from: filters.fromSql,
+    to: filters.toSql,
+  };
+  const conditions = eventFilterConditions(filters, params);
+
+  if (!filters.account && !filters.identity) {
+    const rows = await chJson<{ total: string | number }>(
+      `SELECT count() AS total
+         FROM ${chTable("events")} e
+        WHERE ${conditions.join(" AND ")}`,
+      params,
+      { max_threads: 2 },
+    );
+    return Number(rows[0]?.total ?? 0);
+  }
+
+  const active =
+    "s.session_id != '' AND (s.end_ts IS NULL OR e.ts < s.end_ts)";
+  const predicates = [...conditions];
+  if (filters.account) {
+    // sessionsSource() already restricts the join to this account; require
+    // the event to fall inside the resolved session window.
+    predicates.push(`(${active})`);
+  }
+  if (filters.identity === "mapped") {
+    predicates.push(`(${active}) AND s.account != ''`);
+  } else if (filters.identity === "unmapped") {
+    predicates.push(`((NOT (${active})) OR s.account = '')`);
+  }
+
+  const rows = await chJson<{ total: string | number }>(
+    `SELECT count() AS total
+       FROM ${chTable("events")} e
+       ASOF LEFT JOIN ${sessionsSource(filters)} s
+         ON e.client_ip = s.client_ip AND e.ts >= s.start_ts
+      WHERE ${predicates.join(" AND ")}`,
+    params,
+    { max_threads: 2 },
+  );
+  return Number(rows[0]?.total ?? 0);
+}
+
 async function computeSearchEvents(
   filters: EventFilters,
   page: number,
@@ -295,19 +349,14 @@ async function computeSearchEvents(
   const base = buildBase(filters);
   const offset = (page - 1) * pageSize;
 
-  const countBase = buildBase(filters, "agg");
-  const [totalRows, items] = await Promise.all([
-    chJson<{ total: string | number }>(
-      `SELECT count() AS total FROM (${countBase.sql}) t${countBase.outerWhere}`,
-      countBase.params,
-      { max_threads: 2 },
-    ),
+  const [total, items] = await Promise.all([
+    computeEventTotal(filters),
     queryItems(filters, base, pageSize, offset, order),
   ]);
 
   return {
     items,
-    total: Number(totalRows[0]?.total ?? 0),
+    total,
     page,
     pageSize,
     order,

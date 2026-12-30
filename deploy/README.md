@@ -77,7 +77,9 @@ or packaging the stack.
 cd /root/data/stack/deploy
 cp .env.example .env
 vi .env          # replace every change-me value; set ZEEK_INTERFACE
-# Default bootstrap login is admin / admin123; change ADMIN_PASSWORD before production.
+# Bootstrap login is admin / admin123 on the first run. The UI forces a
+# password change after that first login; the default is never accepted as a
+# new password. You can also set a strong ADMIN_PASSWORD here before first boot.
 
 ./scripts/install-docker.sh     # only on a new host without pinned Docker
 ./scripts/init-data.sh
@@ -102,7 +104,11 @@ vi .env          # replace every change-me value; set ZEEK_INTERFACE
    - redacts plaintext passwords from the SQL post-auth query;
    - enables `session { sql }` in `sites-available/default` and
      `inner-tunnel`, and patches the SQL authorize queries so every user gets
-     one effective `Simultaneous-Use` value (personal > group > default 3);
+     one effective `Simultaneous-Use` value (personal > strictest valid
+     group > default 3);
+   - bounds `simul_count_query` / `simul_verify_query` to `radacct` rows with
+     a Start/Interim write inside the last 7200 s, so a permanently stale open
+     row cannot lock a user out;
    - adds a `NAS-IP-Address := Packet-Src-IP-Address` unlang block to the
      accounting section of `sites-available/default`;
    - creates `radius`/`audit_ui` databases and users, imports both schemas
@@ -111,7 +117,8 @@ vi .env          # replace every change-me value; set ZEEK_INTERFACE
    the ports are published).
 4. `docker compose build` and `docker compose up -d` (or `USE_CI_IMAGES=1`
    to pull the CI-built GHCR images instead; see 3.1).
-5. `healthcheck.sh --wait` then schema verification/fallback imports.
+5. `healthcheck.sh --wait` then idempotent schema re-application/verification
+   for ClickHouse and MariaDB (runs on every deploy, not only on empty volumes).
 
 Placeholders containing `change-me` are rejected by `deploy.sh`. For a lab
 only, `ALLOW_PLACEHOLDER_SECRETS=1 ./scripts/deploy.sh` overrides that.
@@ -224,11 +231,18 @@ in the repository or workflow.
   `RADIUS_INVALID_WINDOW_SECONDS` (default 900) controls the
   invalid-Message-Authenticator window of the health check.
 - ClickHouse: `CH_DB`, `CH_USER`, `CH_PASSWORD`, `CH_RETENTION_DAYS`,
-  `ZEEK_CH_HOST`, `ZEEK_CH_PORT`.
+  `ZEEK_CH_HOST`, `ZEEK_CH_PORT`, `CH_MEM_LIMIT`, `CH_MAX_*`.
+  `deploy.sh` derives `CH_SERVER_MAX_MEMORY_USAGE` as ~80% of `CH_MEM_LIMIT`
+  and writes it back to `.env` (idempotent) so the server stays below the
+  cgroup limit; see `docs/CONFIG.md`.
 - Web: `AUTH_SECRET`, `ADMIN_USER`, `ADMIN_PASSWORD`, `NEXTAUTH_URL`,
-  `WEB_BIND_IP`.
+  `WEB_BIND_IP`. `ADMIN_PASSWORD` only seeds an empty `audit_ui.users` table;
+  the default is accepted for the first login only and the UI forces a change.
 - Collector: `OPNSENSE_URL`, `OPNSENSE_API_KEY`, `OPNSENSE_API_SECRET`,
-  `OPNSENSE_ZONE_ID`, `OPNSENSE_VERIFY_TLS`, `COLLECTOR_POLL_SECONDS`.
+  `OPNSENSE_ZONE_ID`, `OPNSENSE_VERIFY_TLS`, `COLLECTOR_POLL_SECONDS`,
+  `COLLECTOR_RADACCT_REAP_GRACE_SECONDS`,
+  `COLLECTOR_RADACCT_REAP_NAS_IP`, `COLLECTOR_ACCOUNTING_STALE_SECONDS`,
+  `COLLECTOR_ACCOUNTING_ALERT_POLLS`.
 - ops-agent: `OPS_AGENT_TOKEN`.
 - Zeek defaults: `ZEEK_INTERFACE`, `ZEEK_BPF_FILTER`, `ZEEK_ENABLED_LOGS`.
 - Firewall helper: `OPEN_WEB_FIREWALL`, `WEB_ALLOW_CIDR`.
@@ -288,9 +302,22 @@ Other details:
   `Simultaneous-Use` check items but never enforces them.
 - `queries.conf`'s `authorize_check_query` is rewritten to return exactly one
   `Simultaneous-Use` row per user: personal `radcheck` value (1-6), else the
-  first group by `radusergroup.priority` with a 1-6 value, else `3`.
+  **smallest valid value across all group memberships** (1-6; strictest limit
+  wins), else `3`. `radusergroup.priority` is not consulted for concurrency.
   `authorize_group_check_query` excludes `Simultaneous-Use` so the value is not
   duplicated. Change desktop concurrent limits in 认证管理 → 用户管理/用户组.
+- `simul_count_query` and `simul_verify_query` also require
+  `COALESCE(a.acctupdatetime, a.acctstarttime) > NOW() - INTERVAL 7200 SECOND`.
+  This is the SQL-side guard against stale open `radacct` rows; it assumes
+  OPNsense keeps sending Interim-Updates (`Acct-Interim-Interval=300`) for
+  active sessions. A bootstrap run patches it; the running FreeRADIUS keeps
+  using the old query until `docker restart audit-freeradius`.
+- The session collector additionally closes matching `radacct` rows as soon as
+  the portal confirms a session ended (`AcctStopTime IS NULL` guard plus
+  username/acct-session-id/NAS when known). Orphan rows absent from the portal
+  and older than `COLLECTOR_RADACCT_REAP_GRACE_SECONDS` (default 300 s) are
+  swept. This keeps the `radacct` open count aligned with the dashboard and is
+  independent of the FreeRADIUS SQL window.
 - The accounting section starts with an `if (!&NAS-IP-Address)` block that
   copies `Packet-Src-IP-Address`, so radacct rows always carry the NAS IP.
 - Radb/log ownership is set to uid/gid 101 (`freerad`).
@@ -327,9 +354,15 @@ docker compose exec -T mariadb sh -c 'exec mysql -uroot -p"$MARIADB_ROOT_PASSWOR
   < /root/data/volumes/freeradius/raddb/mods-config/sql/main/mysql/schema.sql
 ```
 
+`deploy.sh` now re-applies `contracts/mariadb-ui-schema.sql` on **every**
+deploy (not only when tables are missing), then verifies the 4 audit_ui tables.
+The file is idempotent (`CREATE TABLE IF NOT EXISTS`); future columns must be
+added as `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` (MariaDB 10.11 supports it).
+
 ClickHouse mounts `contracts/clickhouse-schema.sql` into
 `/docker-entrypoint-initdb.d`; init scripts only run on an empty data
-directory. `deploy.sh` waits for the schema and falls back to:
+directory. `deploy.sh` therefore **always** re-applies the whole file instead
+of skipping when the 8 objects exist:
 
 ```bash
 cd /root/data/stack/deploy
@@ -337,6 +370,44 @@ docker compose exec -T clickhouse sh -c \
   'exec clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery' \
   < ../contracts/clickhouse-schema.sql
 ```
+
+The file is idempotent: `CREATE ... IF NOT EXISTS`, `ALTER TABLE ... ADD COLUMN
+IF NOT EXISTS` and `DROP VIEW IF EXISTS audit.events; CREATE VIEW ...`. After
+import, `deploy.sh` verifies 8 objects plus `zeek_http.status_code`,
+`zeek_ssl.established`, `audit.events.success` and `audit.events.server_ip`,
+so an upgrade of an existing volume cannot silently keep the old view. Upgrades must use `deploy.sh` (or the
+manual import above); starting `docker compose up -d` without re-applying the
+schema can leave the web UI querying columns/views that do not exist.
+
+Before manually re-applying on a live host, back up the current view:
+
+```bash
+cd /root/data/stack/deploy
+mkdir -p /root/data/backup
+docker compose exec -T clickhouse sh -c \
+  'exec clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SHOW CREATE VIEW audit.events"' \
+  > "/root/data/backup/audit.events.$(date +%Y%m%d%H%M%S).sql"
+```
+
+Verify the upgrade (expect `4`):
+
+```bash
+cd /root/data/stack/deploy
+docker compose exec -T clickhouse sh -c \
+  'exec clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery' <<'SQL'
+SELECT count() AS required_columns
+  FROM system.columns
+ WHERE database = 'audit'
+   AND ((table = 'zeek_http' AND name = 'status_code')
+     OR (table = 'zeek_ssl' AND name = 'established')
+     OR (table = 'events' AND name = 'success')
+     OR (table = 'events' AND name = 'server_ip'));
+SQL
+```
+
+Then log in as an admin and confirm `/api/events` and `/api/overview?range=24h`
+both return HTTP 200 and a non-empty `topDomains`; clicking a Top IP should
+open `/events?serverIp=...&range=...` with matching rows.
 
 The MariaDB server time zone is pinned to `+08:00` in
 `deploy/mariadb/conf.d/audit.cnf` to match `TZ=Asia/Shanghai` and the
@@ -580,8 +651,10 @@ Details and troubleshooting: `deploy/opnsense/README.md`.
 - If RADIUS packets from OPNsense are dropped, confirm the NAS IP in `.env`,
   rerun `install-firewall-unit.sh`, and check
   `iptables -S DOCKER-USER` and `firewall-cmd --list-rich-rules`.
-- If ClickHouse starts with an old volume that lacks tables, run the fallback
-  import in section 7.
+- If ClickHouse starts with an old volume that lacks tables or new columns,
+  re-run `deploy.sh` (it re-applies the schema every time) or use the manual
+  import in section 7. Do not assume init scripts run again on an existing
+  volume.
 
 ## 13. Assumptions / integration points
 
@@ -600,14 +673,17 @@ written in parallel and are not modified here:
    `site.zeek` wrapper that `@load site/local.zeek` and removes the matching
    `clickhouse-<log>` filter; this assumes the installed Zeek script search
    path includes `share/zeek`.
-3. Session-collector reads `OPNSENSE_*`, `COLLECTOR_POLL_SECONDS`, `DATA_ROOT`,
-   `ASSET_DB`, the `MARIADB_*`/RADIUS variables and `CH_HOST`/`CH_PORT`/
-   `CH_USER`/`CH_PASSWORD`/`CH_DATABASE`; the compose service sources
-   `collector.env` and execs `python -m collector`. The collector writes
-   `/root/data/runtime/collector.health.json`; the web container mounts that
-   directory read-only at `/app/runtime` (uid 1001 cannot traverse `/root`) and
-   sets `COLLECTOR_HEALTH_FILE=/app/runtime/collector.health.json`. It can
-   reach OPNsense via the edge network and the API should accept
+3. Session-collector reads `OPNSENSE_*`, `COLLECTOR_POLL_SECONDS`,
+   `COLLECTOR_RADACCT_REAP_GRACE_SECONDS`,
+   `COLLECTOR_ACCOUNTING_STALE_SECONDS`, `COLLECTOR_ACCOUNTING_ALERT_POLLS`,
+   `DATA_ROOT`, `ASSET_DB`, the `MARIADB_*`/RADIUS variables and
+   `CH_HOST`/`CH_PORT`/`CH_USER`/`CH_PASSWORD`/`CH_DATABASE`; the compose
+   service sources `collector.env` and execs `python -m collector`. The
+   collector writes `/root/data/runtime/collector.health.json`; the web
+   container mounts that directory read-only at `/app/runtime` (uid 1001
+   cannot traverse `/root`) and sets
+   `COLLECTOR_HEALTH_FILE=/app/runtime/collector.health.json`. It can reach
+   OPNsense via the edge network and the API should accept
    `OPNSENSE_VERIFY_TLS=false` for the self-signed certificate.
 4. The web app consumes the env names in `docker-compose.yml` (Auth.js
    `AUTH_SECRET`/`NEXTAUTH_URL`, MariaDB/ClickHouse/ops-agent variables) and

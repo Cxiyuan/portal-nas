@@ -12,6 +12,9 @@ export default async function AdminLayout({
   if (!session) {
     redirect("/login");
   }
+  if (session.mustChangePassword) {
+    redirect("/change-password");
+  }
   if (session.role !== "admin") {
     redirect("/dashboard");
   }

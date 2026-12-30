@@ -77,6 +77,13 @@ class Health:
         self._device_sessions = 0
         self._mapped_device_sessions = 0
         self._recent_device_mappings: list[dict[str, Any]] = []
+        self._accounting_ok: Optional[bool] = None
+        self._accounting_active_sessions = 0
+        self._accounting_matched_sessions = 0
+        self._accounting_open_rows = 0
+        self._accounting_last_write_at: Optional[datetime] = None
+        self._accounting_stale_after_seconds = 0
+        self._accounting_detail = ""
         self._stopped = False
         self._write_error_logged = False
 
@@ -196,6 +203,30 @@ class Health:
         self._mapped_device_sessions = max(0, int(mapped_device_sessions))
         self._recent_device_mappings = recent[:10]
 
+    def set_accounting_snapshot(
+        self,
+        *,
+        ok: bool,
+        active_sessions: int,
+        matched_sessions: int,
+        open_rows: int,
+        last_write_at: Optional[datetime],
+        stale_after_seconds: int,
+        detail: str,
+    ) -> None:
+        """Record whether radacct Start/Interim writes are flowing.
+
+        A false value makes the collector health payload unhealthy so the web
+        health page flags Simultaneous-Use running without accounting data.
+        """
+        self._accounting_ok = bool(ok)
+        self._accounting_active_sessions = max(0, int(active_sessions))
+        self._accounting_matched_sessions = max(0, int(matched_sessions))
+        self._accounting_open_rows = max(0, int(open_rows))
+        self._accounting_last_write_at = last_write_at
+        self._accounting_stale_after_seconds = max(0, int(stale_after_seconds))
+        self._accounting_detail = truncate(detail, 400)
+
     def mark_stopped(self, now: datetime) -> None:
         self._stopped = True
         self._last_poll_attempt_at = self._last_poll_attempt_at or now
@@ -207,7 +238,12 @@ class Health:
             self._last_poll_at is not None
             and (now - self._last_poll_at).total_seconds() <= fresh_after
         )
-        ok = bool(fresh and self._sources["opnsense"].ok and self._sources["clickhouse"].ok)
+        ok = bool(
+            fresh
+            and self._sources["opnsense"].ok
+            and self._sources["clickhouse"].ok
+            and self._accounting_ok is not False
+        )
         return {
             "service": "session-collector",
             "version": self._version,
@@ -226,6 +262,19 @@ class Health:
             "opnsense": self._sources["opnsense"].as_dict(),
             "mariadb": self._sources["mariadb"].as_dict(),
             "clickhouse": self._sources["clickhouse"].as_dict(),
+            "accounting": {
+                "ok": self._accounting_ok,
+                "activeSessions": self._accounting_active_sessions,
+                "matchedSessions": self._accounting_matched_sessions,
+                "openRadacctRows": self._accounting_open_rows,
+                "lastWriteAt": (
+                    iso_utc(self._accounting_last_write_at)
+                    if self._accounting_last_write_at
+                    else None
+                ),
+                "staleAfterSeconds": self._accounting_stale_after_seconds,
+                "detail": self._accounting_detail,
+            },
             "assets": {
                 "ok": self._asset_ok,
                 "assetsLoaded": self._asset_count,

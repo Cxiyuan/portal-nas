@@ -132,6 +132,72 @@ class RadiusClient:
                 records[record.session_id] = record
         return records
 
+    def close_portal_absent_sessions(
+        self,
+        targets: Iterable[tuple[str, str, str]],
+        *,
+        cause: str = "Session-Timeout",
+    ) -> int:
+        """Close open radacct rows for portal sessions that no longer exist.
+
+        Each target is ``(acct_session_id, user_name, nas_ip)``. The UPDATE is
+        guarded by ``AcctStopTime IS NULL`` and, when known, by the exact
+        username and NAS address, so it can never close a row that was already
+        stopped or that belongs to a different account/NAS. It is idempotent:
+        replaying the same target is a no-op once the row is closed.
+
+        This is the write path that keeps FreeRADIUS's Simultaneous-Use count
+        (open radacct rows) aligned with the portal/ClickHouse view.
+        """
+        rows: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        for session_id, user_name, nas_ip in targets:
+            session = text(session_id)
+            if not session or session in seen:
+                continue
+            seen.add(session)
+            rows.append((session, text(user_name), text(nas_ip)))
+        if not rows:
+            return 0
+
+        base_sql = (
+            "UPDATE radacct SET "
+            "AcctStopTime = NOW(), "
+            "AcctUpdateTime = NOW(), "
+            "AcctSessionTime = CASE "
+            "WHEN AcctStartTime IS NULL THEN 0 "
+            "ELSE GREATEST(0, TIMESTAMPDIFF(SECOND, AcctStartTime, NOW())) "
+            "END, "
+            "AcctTerminateCause = %s "
+            "WHERE AcctSessionId = %s AND AcctStopTime IS NULL"
+        )
+
+        conn = self._connection()
+        closed = 0
+        try:
+            conn.begin()
+            with conn.cursor() as cursor:
+                for session_id, user_name, nas_ip in rows:
+                    sql = base_sql
+                    params: list[Any] = [cause, session_id]
+                    if user_name:
+                        sql += " AND UserName = %s"
+                        params.append(user_name)
+                    if nas_ip:
+                        sql += " AND NASIPAddress = %s"
+                        params.append(nas_ip)
+                    cursor.execute(sql, params)
+                    closed += max(0, cursor.rowcount or 0)
+            conn.commit()
+        except pymysql.MySQLError as exc:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001 - rollback must never mask the error
+                pass
+            self.close()
+            raise RadiusError(f"radacct close failed: {_db_error(exc)}") from exc
+        return closed
+
     def fetch_assets(self) -> dict[str, Asset]:
         """Load audit_ui.assets keyed by normalized MAC."""
         sql = (

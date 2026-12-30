@@ -3,6 +3,11 @@ export type Role = "admin" | "auditor";
 export interface SessionUser {
   username: string;
   role: Role;
+  /**
+   * True when the account still uses the bootstrap default password. Such a
+   * session may only call change-password / logout / me until it is rotated.
+   */
+  mustChangePassword?: boolean;
 }
 
 export type EventType = "dns" | "tls" | "http" | "quic";
@@ -34,6 +39,8 @@ export interface EventItem {
   identityStatus: IdentityStatus;
   principalType: string | null;
   ip: string;
+  /** Destination/server IP (empty for DNS events). */
+  serverIp: string;
   host: string;
   target: string;
   detail: string;
@@ -240,6 +247,13 @@ export interface HealthCheck {
   openSessions?: number;
   suspectClientIps?: number;
   multiClientIpSessions?: number;
+  /** Collector: radacct Start/Interim accounting freshness. */
+  accountingOk?: boolean | null;
+  accountingLastWriteAt?: string | null;
+  accountingOpenRows?: number;
+  accountingMatchedSessions?: number;
+  accountingActiveSessions?: number;
+  accountingDetail?: string;
   version?: string;
   source?: string;
   detail?: string;

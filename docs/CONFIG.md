@@ -53,7 +53,10 @@ CH_PASSWORD=change-me
 
 # Web
 AUTH_SECRET=change-me
-# Default bootstrap account; change ADMIN_PASSWORD before production use.
+# Bootstrap admin account; only used to create the first audit_ui.users row
+# when the table is empty. The documented default is accepted for the first
+# login only: the UI forces a password change before any other page/API is
+# available. Set a strong value for a fresh install, or change it after login.
 ADMIN_USER=admin
 ADMIN_PASSWORD=admin123
 NEXTAUTH_URL=http://10.44.77.9
@@ -67,6 +70,11 @@ OPNSENSE_API_KEY=change-me
 OPNSENSE_API_SECRET=change-me
 OPNSENSE_ZONE_ID=0
 COLLECTOR_POLL_SECONDS=10
+# Optional accounting guards (defaults shown).
+# COLLECTOR_RADACCT_REAP_GRACE_SECONDS=300
+# COLLECTOR_RADACCT_REAP_NAS_IP=10.44.77.254   # defaults to OPNSENSE_NAS_IP
+# COLLECTOR_ACCOUNTING_STALE_SECONDS=900
+# COLLECTOR_ACCOUNTING_ALERT_POLLS=6
 
 # ops-agent
 OPS_AGENT_TOKEN=change-me
@@ -243,6 +251,22 @@ not insert a new `radpostauth` row.
 通过 `CH_MEM_LIMIT`、`MARIADB_MEM_LIMIT` 等 compose 变量调整；
 `deploy/.env.example` 给出测试默认值和正式机建议。
 
+### 服务器级内存上限
+
+`deploy/clickhouse/config.d/memory.xml` 的 `max_server_memory_usage` 不再
+写死 6 GiB，而是从 `CH_SERVER_MAX_MEMORY_USAGE` 读取。`deploy.sh` 每次部署
+按 `CH_MEM_LIMIT` 的 80% 计算并写回 `.env`，幂等且随内存限额变化：
+
+| CH_MEM_LIMIT | CH_SERVER_MAX_MEMORY_USAGE（自动生成） |
+|---|---|
+| 3584m（测试） | 3006477107 字节（约 2.8 GiB） |
+| 6g（正式 12 GB） | 5153960755 字节（约 4.8 GiB） |
+
+直接 `docker compose up` 而未设置该变量时，compose 使用保守默认值
+2147483648（2 GiB，低于 2560m 测试 cgroup）。**进程级上限低于 cgroup 是
+code 241 → HTTP 503 语义成立的前提**：若进程被 cgroup OOM-kill，容器会
+重启，页面看到的是连接失败而不是 503。
+
 ### 单查询上限与溢写
 
 Web 查询统一带以下 ClickHouse settings（可由 `.env` 覆盖）：
@@ -261,7 +285,12 @@ QUERY_CACHE_TTL_MS=8000                 # 5–10 s 结果缓存
   并保留 `max_bytes_in_join` 上限。非 ASOF 查询可改用 `grace_hash`。
 - `deploy/clickhouse/users.d/overcommit.xml` 将
   `memory_overcommit_ratio_denominator*` 设为 `0`，避免 overcommit tracker
-  在并发时挑一条有界 web 查询杀掉；硬上限仍是容器 `mem_limit`。
+  在并发时挑一条有界 web 查询杀掉。进程内上限是
+  `max_server_memory_usage`（`CH_SERVER_MAX_MEMORY_USAGE`，约 80% cgroup），
+  容器 `mem_limit` 只是最后防线；只有在进程内上限内才会得到 code 241 →
+  503，越过 cgroup 则会被 OOM-kill。健康检查的 ClickHouse 探针
+  （`SELECT 1`、`max(events.ts)`、采集器状态推断）通过 `skipQueue` 绕开
+  web 查询槽，不受重型仪表盘查询阻塞；它们仍受服务器内存上限约束。
 - Zeek 写入器的 INSERT 显式带 `max_memory_usage=128MiB`、`max_threads=1`；
   collector 的 ClickHouse client 带 `max_memory_usage=128MiB`，避免写入
   流把 web 查询挤出内存预算。
@@ -273,6 +302,13 @@ QUERY_CACHE_TTL_MS=8000                 # 5–10 s 结果缓存
 - 页面切到后台标签页或卸载时停止轮询；切回时补一次。
 - 服务端对 `(filters, range, page, pageSize, order)` 做 8 秒单飞 TTL 缓存，
   多标签页/多管理员共享同一结果，减少重复 ClickHouse 查询。
+- events 分页的 `total`：无 `account`/`identity` 过滤时直接对事件表
+  `count()`，不做 ASOF join；有会话过滤时仍使用时间窗内 `auth_sessions`
+  子查询的 join，但只投影 `account`，不再物化 payload 列。
+- **未完成的验收**：R4 的 10 分钟 × 3 并发 × 10 秒轮询压测仍未执行，
+  现有证据是较短压测（0 次 5xx、`exception_code=241` 为 0）。多标签页/
+  多管理员并发下仍可能出现 503，需按
+  `docs/QA-REMEDIATION-20261229.md` 的验收口径在统一部署阶段复测。
 
 ### 错误语义
 
@@ -293,15 +329,30 @@ QUERY_CACHE_TTL_MS=8000                 # 5–10 s 结果缓存
 
 ## Login rate limiting / trusted proxy
 
-The web app is published directly on `10.44.77.9:80`. Next.js 15 does not
-expose the socket peer address; with `TRUST_PROXY=0` (default) every login
-shares the `direct` bucket: 8 failures per username per 10 minutes plus 60
-failures globally per 10 minutes. This blocks `X-Forwarded-For` spoofing, but a
-client can lock a username (or all logins) for 10 minutes.
+Failed logins are limited in three buckets over a 10-minute window:
 
-For per-client limits, put a trusted reverse proxy (Caddy/Nginx) in front, make
-it overwrite `X-Forwarded-For`, and set `TRUST_PROXY=1`. Never set
-`TRUST_PROXY=1` on a directly exposed port.
+| Bucket | Limit | Scope |
+|---|---|---|
+| Source IP + username | 8 | one account from one source |
+| Source IP (all usernames) | 40 | password spraying from one source |
+| Process-wide | 300 | last-resort backstop |
+
+The global bucket is deliberately high (the old value was 60) so ordinary
+typo bursts do not lock every user; it remains a last-resort cap on total
+brute-force traffic. The per-IP bucket is skipped when the real peer address
+is unavailable (`direct`), so it never degenerates into a global lock.
+
+The web app is published directly on `10.44.77.9:80`; Next.js 15 does not
+expose the socket peer address, so with `TRUST_PROXY=0` (default) every login
+is keyed as `direct|<username>`: per-username and global buckets apply, the
+per-IP bucket does not. This blocks `X-Forwarded-For` spoofing.
+
+For per-client limits, put a trusted reverse proxy (Caddy/Nginx) in front and
+set `TRUST_PROXY=1`. The app uses the **last valid hop** of
+`X-Forwarded-For` (falling back to `X-Real-IP`) and ignores non-IP values.
+Configure the proxy to append with `proxy_add_x_forwarded_for` (or overwrite
+`X-Forwarded-For` with the peer), and never set `TRUST_PROXY=1` on a directly
+exposed port.
 
 ## SELinux
 

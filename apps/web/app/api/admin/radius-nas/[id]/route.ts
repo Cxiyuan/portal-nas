@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import { requireAdminSession } from "@/lib/server/auth";
 import {
   assertSameOrigin,
@@ -54,12 +54,15 @@ export async function PUT(
     const id = parseNasId(rawId);
     const input = radiusNasUpdateSchema.parse(await readJson(request));
     await updateRadiusNas(id, input);
-    await writeAuditLog(admin.username, "radius_nas.update", {
+    const auditOk = await writeAuditLog(admin.username, "radius_nas.update", {
       id,
       fields: Object.keys(input),
       secretChanged: input.secret !== undefined,
     });
-    return NextResponse.json({ ok: true });
+    return NextResponse.json(
+      { ok: true },
+      { headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }
@@ -75,13 +78,16 @@ export async function DELETE(
     const { id: rawId } = await context.params;
     const id = parseNasId(rawId);
     const deleted = await deleteRadiusNas(id);
-    await writeAuditLog(admin.username, "radius_nas.delete", {
+    const auditOk = await writeAuditLog(admin.username, "radius_nas.delete", {
       id,
       nasname: deleted.nasname,
       shortname: deleted.shortname,
       type: deleted.type,
     });
-    return NextResponse.json({ ok: true });
+    return NextResponse.json(
+      { ok: true },
+      { headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }

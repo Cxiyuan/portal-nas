@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import { requireAdminSession } from "@/lib/server/auth";
 import {
   assertSameOrigin,
@@ -55,14 +55,17 @@ export async function PUT(
     );
     const input = radiusGroupUpdateSchema.parse(await readJson(request));
     await updateRadiusGroup(groupname, input);
-    await writeAuditLog(admin.username, "radius_group.update", {
+    const auditOk = await writeAuditLog(admin.username, "radius_group.update", {
       groupname,
       members: input.members.length,
       checkAttributes: input.checkAttributes.length,
       replyAttributes: input.replyAttributes.length,
       concurrentLimit: input.concurrentLimit,
     });
-    return NextResponse.json({ ok: true });
+    return NextResponse.json(
+      { ok: true },
+      { headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }
@@ -80,8 +83,13 @@ export async function DELETE(
       decodeRouteParam(rawGroupname),
     );
     await deleteRadiusGroup(groupname);
-    await writeAuditLog(admin.username, "radius_group.delete", { groupname });
-    return NextResponse.json({ ok: true });
+    const auditOk = await writeAuditLog(admin.username, "radius_group.delete", {
+      groupname,
+    });
+    return NextResponse.json(
+      { ok: true },
+      { headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }

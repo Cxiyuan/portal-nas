@@ -65,8 +65,16 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
 
 - 组名：沿用用户名的 Unicode 规则，1–64 字符，NFC 规范化。
 - `radgroupcheck` / `radgroupreply`：每组可有多条 `attribute/op/value`。
-- `radusergroup`：`username`、`groupname`、`priority`。
+- `radusergroup`：`username`、`groupname`、`priority`。`priority` 仅为
+  FreeRADIUS 表结构兼容而写入 1，**不参与并发判定**（见 4.4）。
 - 删除组只删除组属性和成员关系，不删除用户。
+- 删除用户在同一事务内同时删除其 `radusergroup` 成员关系，不再残留
+  幽灵成员。
+- 历史遗留的孤儿成员（用户已删除、`radusergroup` 仍有行）不会阻塞组
+  编辑：组列表只展示仍存在于 `radcheck`/`radreply` 的成员；只有孤儿成员
+  且无组属性的组也不再列出；更新组时会自动丢弃这些成员、写
+  `console.warn`，并随整组替换清掉存储中的孤儿行；重新创建同名组会先
+  清理这些孤儿行。
 - 写操作使用 MariaDB `GET_LOCK` 按组名串行化，事务提交。
 
 ### 4.2 NAS 客户端
@@ -97,10 +105,36 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
 
 - 每个账号的并发在线上限为 **1–6 的整数**，默认 **3**；用户组也可以设置
   1–6。
-- 生效顺序：**用户个人设置 > 用户组设置 > 默认 3**。用户组按
-  `radusergroup.priority` 升序选择第一个有有效设置的组。
+- 生效顺序：**用户个人设置 > 用户组设置 > 默认 3**。用户属于多个组时，
+  取所有组中合法 1–6 值的**最小值**（最严格限制优先）；1–6 之外的历史/
+  手工值忽略。`radusergroup.priority` 不参与该判定，避免“插入顺序”这类
+  操作员不可控的隐式行为（Web 仍写入 1 仅为表结构兼容）。该规则由
+  bootstrap 的 v2 marker 幂等写入 `queries.conf`；既有部署需重新运行
+  `bootstrap-freeradius.sh` 并重启 `audit-freeradius` 才生效（本次未重启）。
+- Web 用户列表的 `effectiveConcurrentLimit`/`concurrentLimitSource` 与
+  FreeRADIUS 使用同一规则：个人值优先；无个人值时取所有所属组合法值的
+  最小值；都没有则为默认 3。
 - 只在认证时检查：当前 open 的 `radacct` 行数达到生效值时，下一次
   RADIUS 认证返回 `Access-Reject`；不会主动踢掉已在线会话。
+- **陈旧 radacct 行回收**：OPNsense 重启/崩溃可能不下发 Accounting-Stop，
+  导致 `radacct` 行永久 open。会话采集器在确认门户会话消失后（连续
+  `COLLECTOR_SESSION_GRACE_POLLS` 次成功轮询），按
+  `AcctSessionId` + `UserName`（已知时再加 `NASIPAddress`）关闭仍 open 的
+  `radacct` 行：写入 `AcctStopTime`、`AcctUpdateTime`、`AcctSessionTime`，
+  `AcctTerminateCause=Session-Timeout`，且 SQL 始终带
+  `AcctStopTime IS NULL`，因此不会覆盖真实 Stop 或已关闭行。没有对应
+  ClickHouse 状态的孤儿行由同一路径兜底：门户中不存在且最后
+  Start/Interim 写入早于 `COLLECTOR_RADACCT_REAP_GRACE_SECONDS`（默认
+  300 秒）时关闭。门户仍列出的会话、RADIUS 已 Stop 的行、其他 NAS 的行
+  都不会被关闭。
+- **SQL 兜底窗口**：bootstrap 的幂等 patch 会给 `simul_count_query` 与
+  `simul_verify_query` 增加
+  `COALESCE(a.acctupdatetime, a.acctstarttime) > NOW() - INTERVAL 7200 SECOND`
+  条件，即使采集器长时间停机，超过 2 小时没有 Start/Interim 的 open 行也
+  不再计入并发。7200 秒远大于 `Acct-Interim-Interval=300` 和默认
+  `Session-Timeout=3600`，正常在线会话会持续收到 Interim 更新而继续计数；
+  依赖 OPNsense 实际发送 Interim-Update。该 patch 需要重新运行
+  `bootstrap-freeradius.sh` 并重启 `audit-freeradius` 才生效（本次未重启）。
 - 历史用户无需迁移：没有个人/组设置时，FreeRADIUS SQL 每次认证动态返回
   3。
 - API 字段：
@@ -112,13 +146,15 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
     `effectiveConcurrentLimit` 和来源 `concurrentLimitSource`
     （`user` / `group` / `default`）；用户组列表返回 `concurrentLimit`。
 - `Simultaneous-Use` 不作为通用检查属性暴露：用户组 API 会剥离该属性
-  并用专用字段写入，保证每个用户/组只有一条 `Simultaneous-Use`。
+  并用专用字段写入，保证每个用户/组只有一条 `Simultaneous-Use`。若历史
+  数据中一个组存在多条该属性行，Web 与 FreeRADIUS 都取最严格（最小）的
+  合法值，组保存时归并为一条。
 - FreeRADIUS 前置条件（bootstrap 幂等完成）：
   - `sites-available/default` 与 `sites-available/inner-tunnel` 的
     `session { ... }` 中启用 `sql`；缺少它时 `Simultaneous-Use` 完全不生效。
   - `queries.conf` 的 `authorize_check_query` 返回唯一一条生效值
-    （个人 > 组 > 默认 3），`authorize_group_check_query` 排除
-    `Simultaneous-Use`，避免重复。
+    （个人 > 所有所属组中的最严格合法值 > 默认 3），
+    `authorize_group_check_query` 排除 `Simultaneous-Use`，避免重复。
   - `simul_count_query` / `simul_verify_query` 使用未结束的 `radacct` 行
     计数。
 - 取值不在 1–6 内的历史/手工值会被 SQL 忽略并按下一级回退，Web 端与
@@ -136,6 +172,29 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
 - 同时统计 `radius.log` 中最近 `RADIUS_INVALID_WINDOW_SECONDS`
   （默认 900 秒）内的 `invalid Message-Authenticator` 行数，非 0 即在
   系统健康页告警——这是 OPNsense 与 `nas.secret` 不一致的直接信号。
+- **计费写入健康检查**：采集器健康文件新增 `accounting` 段，并在
+  `/api/admin/health` 的“会话采集器”卡片显示“计费写入 / 最近计费写入”。
+  有在线用户会话但连续 `COLLECTOR_ACCOUNTING_ALERT_POLLS`（默认 6）次轮询
+  都没有匹配的 `radacct` 行，或匹配行的 Start/Interim 写入超过
+  `COLLECTOR_ACCOUNTING_STALE_SECONDS`（默认 900 秒）时，计费写入标红并
+  使采集器健康状态异常。这样 OPNsense accounting 未开启/中断时不会静默
+  fail-open，而是直接在系统健康页暴露。无在线会话时该检查显示正常
+  （空 `radacct` 属正常）。
+- **只读验收查询**（在部署主机执行；不要重启 FreeRADIUS）：
+  ```bash
+  cd /root/data/stack/deploy
+  docker compose exec -T mariadb sh -c 'exec mysql -uroot -p"$MARIADB_ROOT_PASSWORD" radius' <<'SQL'
+  SELECT COUNT(*) AS open_rows,
+         SUM(AcctUpdateTime >= NOW() - INTERVAL 15 MINUTE) AS updated_15m,
+         MAX(AcctUpdateTime) AS last_update
+    FROM radacct
+   WHERE AcctStopTime IS NULL;
+  SQL
+  ```
+  `open_rows` 应与系统健康“在线会话”量级一致；`updated_15m` 持续为 0
+  说明 Interim 未写入。采集器关闭陈旧行后，可查
+  `AcctTerminateCause='Session-Timeout'` 且 `AcctStopTime` 由采集器写入的
+  记录（用于事件核对，不代表用户真实下线原因）。
 - 探测结果缓存 10 秒，避免健康页 15 秒轮询或并发请求打爆 `radtest`。
 
 ## 5. 分阶段
@@ -152,8 +211,9 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
 
 1. 用户/组任意 RADIUS 属性编辑（高级属性；用户组已接入，用户仍限超时字段）。
 2. `Simultaneous-Use` 在线数策略与提示：**已实现**。默认 3、可选 1–6，
-   用户 > 用户组 > 默认；用户/组对话框可编辑，列表展示生效值和来源；
-   bootstrap 启用 `session { sql }` 并改写 SQL authorize 查询。
+   用户 > 所有所属组中的最严格合法值 > 默认；用户/组对话框可编辑，列表
+   展示生效值和来源；bootstrap 启用 `session { sql }` 并改写 SQL authorize
+   查询。
 3. 属性字典参考页。
 4. 可选：`radmin` 控制 socket 的服务器状态页。
 
@@ -162,6 +222,13 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
 - NAS secret、用户密码只写不回显；列表接口不返回密码字段。
 - 并发在线数只接受 1–6 的整数；`Simultaneous-Use` 由专用字段唯一写入。
 - `radpostauth.pass` 不进入任何 API 响应。
-- 所有写操作写 `audit_ui.audit_log`。
+- 所有写操作写 `audit_ui.audit_log`。审计写入是 **best-effort**：变更已经
+  提交后，审计插入失败只记结构化 `console.error`，不会让操作返回 500；
+  成功响应会带 `X-Audit-Log: failed` 头。数据库故障期间审计行可能丢失，
+  需要在 web 容器日志中监控 `[audit] write failed`。
 - 认证日志、用户、组、NAS 的读接口仅 `admin` 角色可访问。
 - 不在浏览器端保存/展示 RADIUS 共享密钥。
+- 会话采集器对 `radius.radacct` 需要 `SELECT` 与 `UPDATE`；`UPDATE` 仅用于
+  关闭门户已不存在的 open 行，SQL 始终带 `AcctStopTime IS NULL`，并按
+  已知的 `AcctSessionId` + `UserName` + `NASIPAddress` 限定。禁止授予
+  `radacct` 的 `DELETE`。

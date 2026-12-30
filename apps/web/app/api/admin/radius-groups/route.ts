@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import { requireAdminSession } from "@/lib/server/auth";
 import {
   assertSameOrigin,
@@ -38,14 +38,17 @@ export async function POST(request: NextRequest) {
     assertSameOrigin(request);
     const input = radiusGroupCreateSchema.parse(await readJson(request));
     await createRadiusGroup(input);
-    await writeAuditLog(admin.username, "radius_group.create", {
+    const auditOk = await writeAuditLog(admin.username, "radius_group.create", {
       groupname: input.groupname,
       members: input.members.length,
       checkAttributes: input.checkAttributes.length,
       replyAttributes: input.replyAttributes.length,
       concurrentLimit: input.concurrentLimit ?? null,
     });
-    return NextResponse.json({ ok: true }, { status: 201 });
+    return NextResponse.json(
+      { ok: true },
+      { status: 201, headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }

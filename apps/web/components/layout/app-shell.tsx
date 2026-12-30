@@ -10,6 +10,7 @@ import {
   ChevronsUpDown,
   Clock,
   FileClock,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   MonitorSmartphone,
@@ -198,10 +199,12 @@ function Brand() {
 function SidebarUser({
   user,
   onLogout,
+  onChangePassword,
   loggingOut,
 }: {
   user: SessionUser;
   onLogout: () => void;
+  onChangePassword: () => void;
   loggingOut: boolean;
 }) {
   return (
@@ -246,6 +249,10 @@ function SidebarUser({
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
+              <DropdownMenuItem onSelect={() => onChangePassword()}>
+                <KeyRound data-icon />
+                修改密码
+              </DropdownMenuItem>
               <DropdownMenuItem
                 onSelect={() => void onLogout()}
                 disabled={loggingOut}
@@ -331,6 +338,7 @@ export function AppShell({
             <SidebarUser
               user={user}
               onLogout={() => void handleLogout()}
+              onChangePassword={() => router.push("/change-password")}
               loggingOut={loggingOut}
             />
           </SidebarFooter>

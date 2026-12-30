@@ -17,18 +17,51 @@ export interface AuditLogResponse {
   pageSize: number;
 }
 
+/**
+ * Best-effort audit write.
+ *
+ * The mutation/authentication has already happened when callers invoke this,
+ * so an audit insert failure must not turn a committed action into an HTTP
+ * 500 (the client would retry and hit a duplicate/conflict). Failures are
+ * logged as structured JSON for the container log and surfaced to the caller
+ * as `false`; success responses can then add `X-Audit-Log: failed`.
+ *
+ * Trade-off: `audit_log` rows can be lost during a DB outage. Keep the audit
+ * table on the same MariaDB instance and monitor the web container logs for
+ * `[audit] write failed`.
+ */
 export async function writeAuditLog(
   actor: string,
   action: string,
   detail: Record<string, unknown> = {},
-): Promise<void> {
-  // Audit writes are part of the action, not a best-effort side channel.
-  // A failure propagates to the route so the caller does not report success.
-  await getPool().execute(
-    `INSERT INTO ${uiTable("audit_log")} (actor, action, detail)
-     VALUES (?, ?, ?)`,
-    [actor.slice(0, 128), action.slice(0, 128), JSON.stringify(detail)],
-  );
+): Promise<boolean> {
+  try {
+    await getPool().execute(
+      `INSERT INTO ${uiTable("audit_log")} (actor, action, detail)
+       VALUES (?, ?, ?)`,
+      [actor.slice(0, 128), action.slice(0, 128), JSON.stringify(detail)],
+    );
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(
+      "[audit] write failed; action continues without an audit row",
+      JSON.stringify({
+        actor: actor.slice(0, 128),
+        action: action.slice(0, 128),
+        at: new Date().toISOString(),
+        error: message.slice(0, 500),
+      }),
+    );
+    return false;
+  }
+}
+
+/** Response headers for a successful mutation whose audit write failed. */
+export function auditWarningHeaders(
+  auditOk: boolean,
+): Record<string, string> {
+  return auditOk ? {} : { "X-Audit-Log": "failed" };
 }
 
 function parseDetail(value: unknown): unknown {

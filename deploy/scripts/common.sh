@@ -100,6 +100,23 @@ validate_ipv4() {
   [[ "$value" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "$label is not a valid IPv4 address: $value"
 }
 
+# Converts a docker/compose memory size (3584m, 6g, 6442450944) to bytes.
+# Returns non-zero for values this stack does not use.
+mem_limit_to_bytes() {
+  local value="$1" number unit multiplier
+  [[ "$value" =~ ^([0-9]+)([bBkKmMgG]?)$ ]] || return 1
+  number="${BASH_REMATCH[1]}"
+  unit="${BASH_REMATCH[2]}"
+  case "$unit" in
+    ""|b|B) multiplier=1 ;;
+    k|K) multiplier=1024 ;;
+    m|M) multiplier=1048576 ;;
+    g|G) multiplier=1073741824 ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$(( 10#$number * multiplier ))"
+}
+
 service_status() {
   local service="$1" cid
   cid="$(compose ps -q "$service" 2>/dev/null || true)"

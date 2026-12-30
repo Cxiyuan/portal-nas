@@ -7,6 +7,7 @@
 | 路由 | 说明 |
 | --- | --- |
 | `/login` | 管理员 / 审计员登录 |
+| `/change-password` | 修改密码；仍使用默认密码的账号登录后强制跳转到这里 |
 | `/dashboard` | 在线用户、在线设备、活跃 IP、事件统计、事件趋势、Top 域名、最近在线会话 |
 | `/sessions` | 在线 / 历史会话，按账号、IP、时间过滤，分页与 CSV 导出 |
 | `/events` | DNS / TLS / HTTP / QUIC 事件检索，账号归属、未关联过滤、分页与 CSV 导出 |
@@ -21,8 +22,11 @@
 
 - 使用 `jose` 签发 HS256 JWT，存入 HttpOnly Cookie `audit_session`，默认有效期 8 小时。
 - 使用 `bcryptjs` 校验 `audit_ui.users.password_hash`；未使用 NextAuth / Auth.js。
-- 首次登录时若 `users` 表为空，且用户名/密码与 `ADMIN_USER` / `ADMIN_PASSWORD` 一致，则创建管理员账号。
-- `docs/API.md` 中的 `POST /api/auth/[...nextauth]` 由本实现的 `POST /api/auth/login`、`POST /api/auth/logout` 与 `GET /api/me` 取代。
+- 首次登录时若 `users` 表为空，且用户名/密码与 `ADMIN_USER` / `ADMIN_PASSWORD` 一致，则创建管理员账号。`ADMIN_PASSWORD` 只用于这次种子写入，之后数据库中的 bcrypt hash 才是唯一权威，修改环境变量不会改已存在账号的密码。
+- 默认密码 `admin123` 仍可完成首次登录，但登录后的 JWT 带 `must_change_password` 标记：middleware 强制跳转 `/change-password`，所有需要登录的 API（除 `/api/auth/change-password`、`/api/auth/logout`、`/api/me`）返回 403，直到改密成功。改密成功后接口重新签发不带标记的 Cookie，不强制退出。
+- 新密码要求至少 12 位、不能等于 `admin123` 或用户名、不能为纯数字；改密必须校验当前密码，并写 `audit_ui.audit_log`（`auth.password_changed`）。
+- 用户菜单提供“修改密码”入口；已登录用户也可以自愿访问 `/change-password`。
+- `docs/API.md` 中的 `POST /api/auth/[...nextauth]` 由本实现的 `POST /api/auth/login`、`POST /api/auth/change-password`、`POST /api/auth/logout` 与 `GET /api/me` 取代。
 - 登录失败使用进程内速率限制（同 IP + 用户名 10 分钟 8 次）；容器重启后计数清零。
 - Cookie `Secure` 属性：优先读取 `SESSION_COOKIE_SECURE`；否则根据 `NEXTAUTH_URL` / `AUTH_URL` 是否为 `https://` 推断。内网 HTTP 部署默认关闭。
 
@@ -34,7 +38,7 @@
 | --- | --- | --- |
 | `AUTH_SECRET` | 是 | JWT 签名密钥；不要使用示例值 |
 | `ADMIN_USER` | 是 | 首次启动初始化管理员用户名 |
-| `ADMIN_PASSWORD` | 是 | 首次启动初始化管理员密码 |
+| `ADMIN_PASSWORD` | 是 | 仅在 `users` 表为空时用于首次创建管理员；默认值只允许首次登录并会强制改密 |
 | `SESSION_COOKIE_SECURE` | 否 | `true` / `false`；未设置时按 `NEXTAUTH_URL` 协议推断 |
 | `NEXTAUTH_URL` / `AUTH_URL` | 否 | 本应用不依赖 NextAuth，仅用于推断 Cookie Secure |
 | `DB_HOST` / `DB_PORT` | 否 | MariaDB 地址，默认 `mariadb:3306` |
@@ -53,7 +57,7 @@
 
 ## 数据查询约定
 
-- 事件检索使用 `audit.events` 视图，`ASOF LEFT JOIN audit.auth_sessions_current`（即 `auth_sessions FINAL`）按 `client_ip` 与事件时间关联账号。
+- 事件检索使用 `audit.events` 视图（含 `server_ip`，DNS 事件为空），支持按来源 `ip`、目标 `serverIp`、类型、域名/主机过滤。分页列表先取一页事件再 `ASOF LEFT JOIN audit.auth_sessions_current` 关联账号；无 `account`/`identity` 过滤时 `total` 直接对事件表 `count()`，不做全范围 ASOF。
 - 在线会话 `end_ts = NULL`；账号归属使用 `e.ts < coalesce(s.end_ts, now64(3))` 判断，不会丢失在线会话。
 - 未命中会话的事件保留在结果中：`account = null`、`identityStatus = "unmapped"`，UI 显示“未关联”，支持 `identity=unmapped` 过滤。
 - 设备会话 `account = ''`、`principal_type = 'device'`：会话页显示“设备 / 未关联账号”，不会伪造用户名。

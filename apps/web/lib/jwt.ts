@@ -16,7 +16,12 @@ function secretKey(): Uint8Array {
 }
 
 export async function signSessionToken(user: SessionUser): Promise<string> {
-  return new SignJWT({ role: user.role })
+  return new SignJWT({
+    role: user.role,
+    // Legacy tokens issued before this claim existed are treated as
+    // "no forced change"; they expire within SESSION_MAX_AGE_SECONDS.
+    must_change_password: user.mustChangePassword === true,
+  })
     .setProtectedHeader({ alg: "HS256", typ: "JWT" })
     .setSubject(user.username)
     .setIssuedAt()
@@ -47,7 +52,13 @@ export async function verifySessionToken(
 
     if (!role) return null;
 
-    return { username: payload.sub, role };
+    return {
+      username: payload.sub,
+      role,
+      ...(payload.must_change_password === true
+        ? { mustChangePassword: true }
+        : {}),
+    };
   } catch {
     return null;
   }

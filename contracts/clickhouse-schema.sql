@@ -1,5 +1,11 @@
 -- ClickHouse schema for 30-user office internet audit.
 -- All timestamps are UTC DateTime64(3). Insert ISO-8601 strings or epoch millis.
+--
+-- deploy/scripts/deploy.sh re-applies this whole file on EVERY deploy,
+-- including upgrades of an existing volume. Keep every statement idempotent:
+-- CREATE ... IF NOT EXISTS, ALTER TABLE ... ADD COLUMN IF NOT EXISTS, and the
+-- intentionally DROP/CREATE'd audit.events view (to keep its definition
+-- current). Never add a destructive statement here.
 
 CREATE DATABASE IF NOT EXISTS audit;
 
@@ -143,26 +149,33 @@ ALTER TABLE audit.zeek_http ADD COLUMN IF NOT EXISTS status_code UInt16 DEFAULT 
 -- Useful normalized event view for the UI search endpoint.
 -- account is resolved at query time via ASOF JOIN, not stored here.
 -- success: DNS NOERROR, TLS established, HTTP 2xx/3xx or unknown status 0,
--- QUIC handshake observed. Recreate on deploy so the definition stays current.
+-- QUIC handshake observed.
+-- server_ip is the destination IP for connection events (empty for DNS); it
+-- backs the Top IP -> /events?serverIp=... drill-down.
+-- Recreate on deploy so the definition stays current.
 DROP VIEW IF EXISTS audit.events;
 CREATE VIEW audit.events AS
 SELECT ts, uid, client_ip, 'dns' AS event_type,
        qname AS host, qname AS target, toString(qtype) AS detail,
-       community_id, toUInt8(rcode = 'NOERROR') AS success
+       community_id, toUInt8(rcode = 'NOERROR') AS success,
+       '' AS server_ip
 FROM audit.zeek_dns
 UNION ALL
 SELECT ts, uid, client_ip, 'tls' AS event_type,
        sni AS host, sni AS target, concat(version, ' / ', alpn) AS detail,
-       community_id, established AS success
+       community_id, established AS success,
+       server_ip
 FROM audit.zeek_ssl
 UNION ALL
 SELECT ts, uid, client_ip, 'http' AS event_type,
        host, concat(method, ' ', uri) AS target, user_agent AS detail,
        community_id,
-       toUInt8(status_code = 0 OR (status_code >= 200 AND status_code < 400)) AS success
+       toUInt8(status_code = 0 OR (status_code >= 200 AND status_code < 400)) AS success,
+       server_ip
 FROM audit.zeek_http
 UNION ALL
 SELECT ts, uid, client_ip, 'quic' AS event_type,
        sni AS host, sni AS target, concat(version, ' / ', alpn) AS detail,
-       community_id, toUInt8(1) AS success
+       community_id, toUInt8(1) AS success,
+       server_ip
 FROM audit.zeek_quic;

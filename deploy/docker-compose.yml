@@ -85,6 +85,10 @@ services:
       CLICKHOUSE_USER: ${CH_USER:-default}
       CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?CH_PASSWORD is required}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+      # Server-wide memory cap (< mem_limit). deploy.sh regenerates it as ~80%
+      # of CH_MEM_LIMIT; the default below is safe for the 2560m test default.
+      # If CH_MEM_LIMIT is changed without running deploy.sh, set this too.
+      CH_SERVER_MAX_MEMORY_USAGE: ${CH_SERVER_MAX_MEMORY_USAGE:-2147483648}
     volumes:
       - "${DATA_ROOT:-/root/data}/volumes/clickhouse:/var/lib/clickhouse:Z"
       - "${DATA_ROOT:-/root/data}/volumes/clickhouse-logs:/var/log/clickhouse-server:Z"
@@ -223,6 +227,10 @@ services:
       OPNSENSE_ZONE_ID: ${OPNSENSE_ZONE_ID:-0}
       OPNSENSE_VERIFY_TLS: ${OPNSENSE_VERIFY_TLS:-false}
       COLLECTOR_POLL_SECONDS: ${COLLECTOR_POLL_SECONDS:-10}
+      COLLECTOR_RADACCT_REAP_GRACE_SECONDS: ${COLLECTOR_RADACCT_REAP_GRACE_SECONDS:-300}
+      COLLECTOR_RADACCT_REAP_NAS_IP: ${OPNSENSE_NAS_IP:-}
+      COLLECTOR_ACCOUNTING_STALE_SECONDS: ${COLLECTOR_ACCOUNTING_STALE_SECONDS:-900}
+      COLLECTOR_ACCOUNTING_ALERT_POLLS: ${COLLECTOR_ACCOUNTING_ALERT_POLLS:-6}
       DATA_ROOT: /root/data
       ASSET_DB: ${UI_DB_NAME:-audit_ui}
       COLLECTOR_RUNTIME_DIR: /run/audit/collector

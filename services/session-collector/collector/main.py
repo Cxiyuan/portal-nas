@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import signal
 import threading
@@ -14,7 +15,12 @@ from .clickhouse_sink import ClickHouseSink, SinkError
 from .config import Config, ConfigError
 from .health import Health
 from .log import JsonLogger, describe_error
-from .models import PRINCIPAL_DEVICE, Asset, PortalSession, RadAcctRecord
+from .models import (
+    PRINCIPAL_DEVICE,
+    Asset,
+    PortalSession,
+    RadAcctRecord,
+)
 from .opnsense import (
     OpnsenseAuthError,
     OpnsenseClient,
@@ -29,6 +35,7 @@ from .reconcile import (
     Reconciler,
     lookup_radius,
     resolve_identity,
+    select_radacct_close_targets,
 )
 from .util import (
     Backoff,
@@ -69,6 +76,9 @@ class Collector:
         self._ch_backoff = Backoff(config.backoff_base_seconds, config.backoff_max_seconds)
 
         self._radius_cache: dict[str, RadAcctRecord] = {}
+        self._radius_source_ok = False
+        self._accounting_miss_polls = 0
+        self._accounting_last_state: Optional[bool] = None
         self._assets: dict[str, Asset] = {}
         self._assets_next_at: Optional[datetime] = None
         self._state_loaded = False
@@ -231,6 +241,8 @@ class Collector:
         if sessions is not None:
             result = self.reconciler.reconcile(sessions, radius_map, now=now)
             self._after_reconcile(sessions, radius_map, result, now)
+            self._reap_portal_absent_accounting(sessions, radius_map, result, now)
+            self._update_accounting_health(sessions, radius_map, now)
             self.health.record_poll(
                 now=now,
                 duration_ms=int((time.monotonic() - cycle_started) * 1000),
@@ -335,6 +347,7 @@ class Collector:
             )
         except Exception as exc:  # noqa: BLE001 - driver/parse failures
             delay = self._radius_backoff.fail(now)
+            self._radius_source_ok = False
             message = describe_error(exc)
             self.health.source_error("mariadb", now, message, self._radius_backoff.next_retry_at)
             self.log.warning(
@@ -346,6 +359,7 @@ class Collector:
             )
             return self._radius_cache
         self._radius_cache = records
+        self._radius_source_ok = True
         self._radius_backoff.success()
         self.health.source_ok("mariadb", now)
         self.log.debug("mariadb_accounting_loaded", sessions=len(records))
@@ -374,6 +388,171 @@ class Collector:
         self._assets_next_at = now + timedelta(seconds=self.config.asset_refresh_seconds)
         self.health.set_assets_ok(now, len(assets))
         self.log.info("assets_loaded", assets=len(assets))
+
+    # ------------------------------------------------------ radacct lifecycle
+
+    def _accounting_nas_matches(self, nas_ip: str) -> bool:
+        """Only reap radacct rows that belong to the configured OPNsense NAS.
+
+        ``nas_id`` is the OPNSENSE_URL host. When it is not an IP literal (for
+        example a DNS name) we cannot compare it to NASIPAddress and allow the
+        row; the acct-session-id + username guards still apply.
+        """
+        configured = self.config.radacct_reap_nas_ip or self.config.nas_id
+        if not nas_ip or not configured:
+            return True
+        try:
+            return ipaddress.ip_address(nas_ip) == ipaddress.ip_address(configured)
+        except ValueError:
+            return True
+
+    def _reap_portal_absent_accounting(
+        self,
+        sessions: list[PortalSession],
+        radius_map: dict[str, RadAcctRecord],
+        result: ReconcileResult,
+        now: datetime,
+    ) -> None:
+        """Close radacct rows for portal sessions that are really gone.
+
+        Two paths feed the same idempotent UPDATE:
+          * portal-confirmed endings (session_expired / stale_open_session)
+            are closed immediately;
+          * open accounting rows absent from the portal for longer than
+            COLLECTOR_RADACCT_REAP_GRACE_SECONDS are swept even when no
+            ClickHouse state exists (collector was down before the session).
+
+        Rows with a RADIUS stop are never touched. The SQL also requires
+        AcctStopTime IS NULL plus username/NAS when known, so an active session
+        that is still listed by the portal cannot be closed.
+        """
+        if not self._radius_source_ok:
+            return
+
+        targets = select_radacct_close_targets(
+            {session.session_id for session in sessions},
+            result.transitions,
+            radius_map,
+            now=now,
+            orphan_grace_seconds=self.config.radacct_reap_grace_seconds,
+            nas_match=self._accounting_nas_matches,
+        )
+        if not targets:
+            return
+
+        try:
+            closed = self.radius.close_portal_absent_sessions(targets)
+        except Exception as exc:  # noqa: BLE001 - repair must not kill the cycle
+            self.log.warning(
+                "radacct_reap_failed",
+                candidates=len(targets),
+                error=describe_error(exc),
+            )
+            return
+        if closed:
+            self.log.info(
+                "radacct_sessions_closed",
+                closed=closed,
+                candidates=len(targets),
+                cause="Session-Timeout",
+            )
+
+    def _update_accounting_health(
+        self,
+        sessions: list[PortalSession],
+        radius_map: dict[str, RadAcctRecord],
+        now: datetime,
+    ) -> None:
+        """Alert when Simultaneous-Use is silently running on no accounting."""
+        # MAC/device sessions have no per-user Simultaneous-Use limit; only
+        # real user sessions are expected to produce radacct accounting.
+        user_sessions = 0
+        matched_sessions = 0
+        last_write: Optional[datetime] = None
+        for session in sessions:
+            accounting = lookup_radius(radius_map, session.session_id)
+            _, principal_type = resolve_identity(
+                session.user_name,
+                accounting.user_name if accounting is not None else "",
+            )
+            if principal_type == PRINCIPAL_DEVICE:
+                continue
+            user_sessions += 1
+            if accounting is None or accounting.stop_ts is not None:
+                continue
+            matched_sessions += 1
+            written = accounting.update_ts or accounting.start_ts
+            if written is not None and (last_write is None or written > last_write):
+                last_write = written
+
+        open_rows = sum(
+            1 for accounting in radius_map.values() if accounting.stop_ts is None
+        )
+        stale_after = self.config.accounting_stale_seconds
+
+        if not self._radius_source_ok:
+            ok = False
+            detail = "MariaDB accounting 查询失败，无法确认 radacct 写入"
+        elif user_sessions == 0:
+            ok = True
+            self._accounting_miss_polls = 0
+            detail = "当前无在线用户会话，radacct 为空属正常"
+        elif matched_sessions == 0:
+            self._accounting_miss_polls += 1
+            if self._accounting_miss_polls >= self.config.accounting_alert_polls:
+                ok = False
+                detail = (
+                    f"{user_sessions} 个在线用户会话均无 radacct 记录；"
+                    "OPNsense accounting 可能未开启，Simultaneous-Use 会静默失效"
+                )
+            else:
+                ok = True
+                detail = "等待 radacct Start/Interim 写入"
+        else:
+            self._accounting_miss_polls = 0
+            if last_write is None:
+                ok = False
+                detail = "在线会话缺少 radacct 开始/更新时间"
+            else:
+                age = max(0.0, (now - last_write).total_seconds())
+                if age > stale_after:
+                    ok = False
+                    detail = (
+                        f"radacct 最近写入距今 {int(age)} 秒"
+                        f"（阈值 {stale_after} 秒）；Interim-Update 可能已停止"
+                    )
+                else:
+                    ok = True
+                    detail = "radacct Start/Interim 写入正常"
+
+        if self._accounting_last_state is not ok:
+            if not ok:
+                self.log.error(
+                    "radacct_accounting_unhealthy",
+                    detail=detail,
+                    userSessions=user_sessions,
+                    matchedSessions=matched_sessions,
+                    openRadacctRows=open_rows,
+                    lastWriteAt=iso_utc(last_write),
+                )
+            elif self._accounting_last_state is False:
+                self.log.info(
+                    "radacct_accounting_recovered",
+                    userSessions=user_sessions,
+                    matchedSessions=matched_sessions,
+                    lastWriteAt=iso_utc(last_write),
+                )
+            self._accounting_last_state = ok
+
+        self.health.set_accounting_snapshot(
+            ok=ok,
+            active_sessions=user_sessions,
+            matched_sessions=matched_sessions,
+            open_rows=open_rows,
+            last_write_at=last_write,
+            stale_after_seconds=stale_after,
+            detail=detail,
+        )
 
     # ------------------------------------------------------------- reconcile
 

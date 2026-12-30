@@ -33,6 +33,7 @@ export function parseEventQuery(searchParams: URLSearchParams): ParsedEventQuery
       type: parsed.type as EventType | undefined,
       account: parsed.account,
       ip: parsed.ip,
+      serverIp: parsed.serverIp,
       domain: parsed.domain,
       q: parsed.q,
       identity: parsed.identity,

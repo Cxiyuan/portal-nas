@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import { requireAdminSession } from "@/lib/server/auth";
 import {
   assertSameOrigin,
@@ -40,7 +40,7 @@ export async function POST(request: NextRequest) {
     const input = radiusUserCreateSchema.parse(await readJson(request));
     const defaults = await getRadiusTimeoutDefaults();
     await createRadiusUser(input, defaults);
-    await writeAuditLog(admin.username, "radius_user.create", {
+    const auditOk = await writeAuditLog(admin.username, "radius_user.create", {
       username: input.username,
       hasPassword: true,
       timeouts: {
@@ -50,7 +50,10 @@ export async function POST(request: NextRequest) {
       },
       concurrentLimit: input.concurrentLimit ?? null,
     });
-    return NextResponse.json({ ok: true }, { status: 201 });
+    return NextResponse.json(
+      { ok: true },
+      { status: 201, headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }

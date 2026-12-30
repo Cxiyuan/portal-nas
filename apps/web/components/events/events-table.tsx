@@ -122,6 +122,14 @@ export function EventsTable({
                 >
                   {item.host || "—"}
                 </p>
+                {item.serverIp ? (
+                  <p
+                    className="max-w-[220px] truncate font-mono text-[10px] text-muted-foreground"
+                    title={`目标 IP ${item.serverIp}`}
+                  >
+                    → {item.serverIp}
+                  </p>
+                ) : null}
               </TableCell>
               <TableCell className="hidden lg:table-cell">
                 <p

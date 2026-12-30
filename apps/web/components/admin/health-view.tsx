@@ -172,6 +172,31 @@ function ServiceDetails({
               </Badge>
             </div>
           ) : null}
+          {check.accountingOk !== undefined && check.accountingOk !== null ? (
+            <>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-muted-foreground">计费写入</span>
+                <Badge
+                  variant={check.accountingOk ? "success" : "destructive"}
+                  className="gap-1"
+                >
+                  <span className="size-1.5 rounded-full bg-current" />
+                  {check.accountingOk ? "正常" : "异常"}
+                </Badge>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-muted-foreground">最近计费写入</span>
+                <span
+                  className="text-right text-xs"
+                  title={formatDateTime(check.accountingLastWriteAt)}
+                >
+                  {check.accountingLastWriteAt
+                    ? formatRelative(check.accountingLastWriteAt)
+                    : "暂无数据"}
+                </span>
+              </div>
+            </>
+          ) : null}
           <div className="flex items-center justify-between gap-3">
             <span className="text-muted-foreground">数据来源</span>
             <Badge variant="outline">

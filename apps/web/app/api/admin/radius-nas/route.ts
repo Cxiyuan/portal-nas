@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { writeAuditLog } from "@/lib/server/audit-log";
+import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import { requireAdminSession } from "@/lib/server/auth";
 import {
   assertSameOrigin,
@@ -35,14 +35,17 @@ export async function POST(request: NextRequest) {
     assertSameOrigin(request);
     const input = radiusNasCreateSchema.parse(await readJson(request));
     const id = await createRadiusNas(input);
-    await writeAuditLog(admin.username, "radius_nas.create", {
+    const auditOk = await writeAuditLog(admin.username, "radius_nas.create", {
       id,
       nasname: input.nasname,
       shortname: input.shortname,
       type: input.type,
       hasSecret: true,
     });
-    return NextResponse.json({ ok: true, id }, { status: 201 });
+    return NextResponse.json(
+      { ok: true, id },
+      { status: 201, headers: auditWarningHeaders(auditOk) },
+    );
   } catch (error) {
     return handleRouteError(error);
   }
