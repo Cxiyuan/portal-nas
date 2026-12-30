@@ -306,10 +306,11 @@ QUERY_CACHE_TTL_MS=8000                 # 5–10 s 结果缓存
 - events 分页的 `total`：无 `account`/`identity` 过滤时直接对事件表
   `count()`，不做 ASOF join；有会话过滤时仍使用时间窗内 `auth_sessions`
   子查询的 join，但只投影 `account`，不再物化 payload 列。
-- **未完成的验收**：R4 的 10 分钟 × 3 并发 × 10 秒轮询压测仍未执行，
-  现有证据是较短压测（0 次 5xx、`exception_code=241` 为 0）。多标签页/
-  多管理员并发下仍可能出现 503，需按
-  `docs/QA-REMEDIATION-20261229.md` 的验收口径在统一部署阶段复测。
+- **已完成的 R4 验收**：2026-12-30 10 分钟 × 3 并发 × 10 秒轮询
+  events/overview，共 360 请求全部 200，0 次 5xx，窗口内
+  `exception_code=241` 为 0；ClickHouse/web 无 OOM、无重启；p95 1.308s、
+  max 1.857s；窗口内单查询峰值内存约 96.5 MiB，ClickHouse 容器峰值约
+  1.84 GiB / 3.5 GiB。多标签页/多管理员更高并发仍建议继续观察。
 
 ### 错误语义
 

@@ -188,9 +188,13 @@ Access-Reject。以上 8 字符仅作为故障历史保留。
   压测窗口 `exception_code=241` 计数 0。
 - 2026-12-30（F10）：events 分页 `total` 在无 `account`/`identity` 时改为
   直接对 `audit.events` 做 `count()`，不再做全范围 ASOF join；有会话过滤
-  时仍使用时间窗 join，但只投影 `account`。**10 分钟 × 3 并发验收压测仍
-  未执行**，统一部署阶段仍需按上面的验收口径复测；详见 `docs/CONFIG.md`
-  的 R4 章节。
+  时仍使用时间窗 join，但只投影 `account`。
+- **2026-12-30 10 分钟验收压测：通过。** 3 个并发会话 × 每 10 秒轮询
+  events/overview，持续 600 秒；共 360 个请求全部 200，0 次 5xx，
+  `system.query_log` 窗口内 `exception_code=241` 为 0；ClickHouse/web
+  无 OOM、无重启；延迟 p50 0.851s、p95 1.308s、max 1.857s；窗口内单查询
+  峰值内存约 96.5 MiB，ClickHouse 容器峰值约 1.84 GiB / 3.5 GiB。
+  临时压测账号已删除，未修改配置。详见 `docs/CONFIG.md` 的 R4 章节。
 
 ## 附带建议（非本次三项，登记备查）
 
