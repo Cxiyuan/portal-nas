@@ -69,6 +69,7 @@ OPNSENSE_URL=https://10.44.77.254
 OPNSENSE_API_KEY=change-me
 OPNSENSE_API_SECRET=change-me
 OPNSENSE_ZONE_ID=0
+OPNSENSE_VERIFY_TLS=false
 COLLECTOR_POLL_SECONDS=10
 # Optional accounting guards (defaults shown).
 # COLLECTOR_RADACCT_REAP_GRACE_SECONDS=300
@@ -114,6 +115,22 @@ API. After saving, click **保存并应用采集器** so ops-agent regenerates
 The UI values override the `OPNSENSE_API_KEY` / `OPNSENSE_API_SECRET`
 environment fallbacks. `OPNSENSE_URL=https://10.44.77.254` requires
 `OPNSENSE_VERIFY_TLS=false` while OPNsense uses its self-signed certificate.
+The web container reads the same UI settings (or `OPNSENSE_URL` /
+`OPNSENSE_API_KEY` / `OPNSENSE_API_SECRET` fallbacks) for the account
+force-disconnect button, plus `OPNSENSE_ZONE_ID` (default `0`) and
+`OPNSENSE_VERIFY_TLS`. It must have a network route to the OPNsense base URL.
+The API key's user needs permission to run `captiveportal disconnect`
+(an admin-capable key); a limited collector-only key can return HTTP 403.
+
+OPNsense 26.7's session disconnect endpoint takes a form `sessionId`
+(`POST /api/captiveportal/session/disconnect/{zoneid}`; the path zone is
+deprecated). The web UI therefore maps the selected IP to the current session
+IDs from `auth_sessions_current` instead of sending an `ip` parameter. An
+unknown/already-removed session answers `terminateCause=UNKNOWN`, which the UI
+reports as “已离线”, not as a server error. Source of truth:
+`opnsense/core` `stable/26.7`
+`SessionController.php` (`disconnectAction`, L88–L108) and
+`scripts/captiveportal/disconnect.py` (L41–L49).
 
 Secrets are never committed. `.env.example` contains placeholders only.
 

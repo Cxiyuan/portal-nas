@@ -1,0 +1,1522 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'" />
+  <title>上网认证登陆</title>
+  <style>
+    :root {
+      --bg: #050a14;
+      --bg-center: #0d1b36;
+      --card-bg: rgba(10, 18, 35, 0.76);
+      --border: rgba(56, 189, 248, 0.28);
+      --accent: #38bdf8;
+      --accent-dark: #0284c7;
+      --accent-glow: rgba(56, 189, 248, 0.42);
+      --ok: #34d399;
+      --ok-glow: rgba(52, 211, 153, 0.38);
+      --text: #e2e8f0;
+      --text-dim: #94a3b8;
+      --muted: #64748b;
+      --warn-bg: rgba(245, 158, 11, 0.12);
+      --warn-border: rgba(245, 158, 11, 0.36);
+      --warn-text: #fde68a;
+      --error-bg: rgba(239, 68, 68, 0.14);
+      --error-border: rgba(239, 68, 68, 0.45);
+      --error-text: #fca5a5;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    html {
+      height: 100%;
+    }
+
+    body {
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 20px;
+      background: radial-gradient(circle at 50% 20%, var(--bg-center) 0%, var(--bg) 72%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      overflow-x: hidden;
+      overflow-y: auto;
+      padding: 24px 20px;
+      padding:
+        max(24px, env(safe-area-inset-top))
+        max(20px, env(safe-area-inset-right))
+        max(24px, env(safe-area-inset-bottom))
+        max(20px, env(safe-area-inset-left));
+    }
+
+    /* 动态粒子连线背景画布 */
+    #net-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 0;
+      pointer-events: none;
+    }
+
+    /* 青蓝色微弱网格背景 */
+    .grid-overlay {
+      position: fixed;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(56, 189, 248, 0.045) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 189, 248, 0.045) 1px, transparent 1px);
+      background-size: 40px 40px;
+      z-index: 1;
+      pointer-events: none;
+    }
+
+    /* 卡片外部正上方警示提醒条 */
+    .notice-bar {
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      max-width: 520px;
+      padding: 13px 18px;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      border-radius: 8px;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      color: var(--warn-text);
+      font-size: 13.5px;
+      line-height: 1.65;
+      text-align: center;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), inset 0 0 16px rgba(245, 158, 11, 0.06);
+      word-break: break-word;
+    }
+
+    /* 登录/成功共用主卡片 */
+    .card {
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      max-width: 460px;
+      padding: 36px 32px 32px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      box-shadow: 0 0 44px rgba(0, 0, 0, 0.62), inset 0 0 26px rgba(56, 189, 248, 0.06);
+    }
+
+    /* HUD 四角青蓝色直角科技边框 */
+    .card::before,
+    .card::after,
+    .hud-corners::before,
+    .hud-corners::after {
+      content: "";
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      border-color: var(--accent);
+      border-style: solid;
+      pointer-events: none;
+    }
+
+    .card::before { top: -1px; left: -1px; border-width: 2px 0 0 2px; }
+    .card::after { top: -1px; right: -1px; border-width: 2px 2px 0 0; }
+    .hud-corners::before { bottom: -1px; left: -1px; border-width: 0 0 2px 2px; }
+    .hud-corners::after { bottom: -1px; right: -1px; border-width: 0 2px 2px 0; }
+
+    /* 青蓝色渐变科技感标题 */
+    .card-title {
+      text-align: center;
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: 3px;
+      margin-bottom: 28px;
+      color: #e0f2fe;
+      background: linear-gradient(90deg, #e0f2fe 0%, #38bdf8 50%, #0284c7 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+      text-shadow: 0 0 24px rgba(56, 189, 248, 0.28);
+    }
+
+    /* 错误提示框 */
+    .alert {
+      display: none;
+      margin-bottom: 18px;
+      padding: 10px 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--error-text);
+      background: var(--error-bg);
+      border: 1px solid var(--error-border);
+      border-radius: 2px;
+      word-break: break-word;
+    }
+
+    .alert.show {
+      display: block;
+      animation: alert-in 0.18s ease both;
+    }
+
+    /* 表单控件 */
+    .field {
+      margin-bottom: 18px;
+    }
+
+    .field label {
+      display: block;
+      font-size: 13px;
+      color: var(--text-dim);
+      margin-bottom: 7px;
+      letter-spacing: 0.6px;
+    }
+
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .field input {
+      width: 100%;
+      padding: 13px 14px;
+      background: rgba(2, 6, 23, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 2px;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 15px;
+      line-height: 1.4;
+      outline: none;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease, opacity 0.2s ease;
+    }
+
+    .field input.has-toggle {
+      padding-right: 64px;
+    }
+
+    .field input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.24);
+    }
+
+    .field input::placeholder {
+      color: rgba(100, 116, 139, 0.85);
+    }
+
+    .field input:disabled {
+      opacity: 0.72;
+      cursor: wait;
+    }
+
+    /* 密码显示/隐藏文字按钮 */
+    .toggle-password {
+      position: absolute;
+      right: 4px;
+      min-width: 52px;
+      min-height: 40px;
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 13px;
+      cursor: pointer;
+      padding: 6px 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: color 0.2s ease, opacity 0.2s ease;
+    }
+
+    .toggle-password:hover,
+    .toggle-password:active {
+      color: var(--accent);
+    }
+
+    .toggle-password:disabled {
+      opacity: 0.45;
+      cursor: wait;
+    }
+
+    /* 提交/操作按钮 */
+    .submit-btn {
+      position: relative;
+      width: 100%;
+      min-height: 48px;
+      margin-top: 8px;
+      padding: 13px 16px;
+      background: linear-gradient(90deg, var(--accent-dark), var(--accent));
+      border: none;
+      border-radius: 2px;
+      color: #030712;
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 2px;
+      cursor: pointer;
+      overflow: hidden;
+      transition: opacity 0.2s ease, box-shadow 0.2s ease, transform 0.15s ease;
+    }
+
+    .submit-btn:hover:not(:disabled) {
+      box-shadow: 0 0 22px var(--accent-glow);
+    }
+
+    .submit-btn:active:not(:disabled) {
+      transform: scale(0.99);
+    }
+
+    .submit-btn:disabled {
+      opacity: 0.78;
+      cursor: wait;
+    }
+
+    .btn-text {
+      position: relative;
+      z-index: 1;
+    }
+
+    /* 底部白色进度条 */
+    .progress-bar {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 3px;
+      width: 0%;
+      z-index: 2;
+      background: #ffffff;
+      box-shadow: 0 0 8px rgba(255, 255, 255, 0.85);
+      transition: width 0.2s ease;
+    }
+
+    .submit-btn.loading .progress-bar {
+      width: 95%;
+      transition: width 20s cubic-bezier(0.22, 0.61, 0.36, 1);
+    }
+
+    .submit-btn.loading::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background: linear-gradient(110deg, transparent 20%, rgba(255, 255, 255, 0.28) 50%, transparent 80%);
+      transform: translateX(-100%);
+      animation: shimmer 1.4s linear infinite;
+    }
+
+    .submit-btn.loading .btn-text {
+      animation: text-pulse 1.2s ease-in-out infinite;
+    }
+
+    /* 成功视图 */
+    #success-view {
+      text-align: center;
+    }
+
+    #success-view:not([hidden]) {
+      animation: view-in 0.35s ease both;
+    }
+
+    .success-badge {
+      width: 58px;
+      height: 58px;
+      margin: 0 auto 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid rgba(52, 211, 153, 0.55);
+      border-radius: 50%;
+      background: rgba(52, 211, 153, 0.08);
+      color: var(--ok);
+      font-size: 26px;
+      font-weight: 700;
+      line-height: 1;
+      box-shadow: 0 0 28px var(--ok-glow), inset 0 0 18px rgba(52, 211, 153, 0.08);
+      animation: badge-pop 0.4s cubic-bezier(0.2, 0.9, 0.3, 1.3) both;
+    }
+
+    .success-title {
+      margin-bottom: 12px;
+    }
+
+    .success-title:focus {
+      outline: none;
+    }
+
+    /* 翠绿色成功状态文字 */
+    .status-text {
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--ok);
+      letter-spacing: 0.6px;
+      margin-bottom: 24px;
+      text-shadow: 0 0 14px var(--ok-glow);
+    }
+
+    /* 倒计时提示框 */
+    .countdown-box {
+      padding: 14px 16px;
+      background: rgba(2, 6, 23, 0.68);
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      border-radius: 2px;
+      margin-bottom: 20px;
+      font-size: 14.5px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+
+    .countdown-box strong {
+      color: #e0f2fe;
+      font-size: 16px;
+      font-variant-numeric: tabular-nums;
+      margin: 0 3px;
+    }
+
+    .target-host {
+      display: block;
+      margin-top: 6px;
+      font-size: 12.5px;
+      color: var(--text-dim);
+      word-break: break-all;
+    }
+
+    /* 4px 高翠绿到青蓝色渐变进度条 */
+    .bar-track {
+      width: 100%;
+      height: 4px;
+      background: rgba(148, 163, 184, 0.18);
+      border-radius: 2px;
+      overflow: hidden;
+      margin-bottom: 20px;
+    }
+
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--ok), var(--accent));
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.55);
+      transition: width 0.08s linear;
+    }
+
+    .action-btn {
+      display: block;
+      max-width: 220px;
+      margin: 18px auto 0;
+    }
+
+    .success-hint {
+      margin-top: 14px;
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: var(--muted);
+    }
+
+    .session-note {
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid rgba(148, 163, 184, 0.18);
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--muted);
+    }
+
+    /* 禁用 JavaScript 时的提示 */
+    .noscript-warning {
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      max-width: 520px;
+      padding: 12px 16px;
+      border: 1px solid var(--error-border);
+      border-radius: 4px;
+      background: var(--error-bg);
+      color: var(--error-text);
+      font-size: 13px;
+      line-height: 1.6;
+      text-align: center;
+    }
+
+    /* 键盘可访问性 */
+    .submit-btn:focus-visible,
+    .toggle-password:focus-visible {
+      outline: 2px solid #7dd3fc;
+      outline-offset: 2px;
+    }
+
+    /* 电脑端 (>= 1025px) */
+    @media (min-width: 1025px) {
+      .notice-bar,
+      .noscript-warning {
+        max-width: 540px;
+      }
+    }
+
+    /* 平板端适配 (481px ~ 1024px) */
+    @media (min-width: 481px) and (max-width: 1024px) {
+      .notice-bar,
+      .noscript-warning {
+        max-width: 460px;
+      }
+
+      .card {
+        max-width: 420px;
+        padding: 32px 28px 28px;
+      }
+    }
+
+    /* 手机端适配 (<= 480px) */
+    @media (max-width: 480px) {
+      body {
+        gap: 16px;
+        padding: 18px 14px;
+        padding:
+          max(18px, env(safe-area-inset-top))
+          max(14px, env(safe-area-inset-right))
+          max(18px, env(safe-area-inset-bottom))
+          max(14px, env(safe-area-inset-left));
+      }
+
+      .notice-bar,
+      .noscript-warning {
+        max-width: 100%;
+        padding: 11px 14px;
+        font-size: 12.5px;
+        line-height: 1.55;
+        text-align: left;
+      }
+
+      .card {
+        max-width: 100%;
+        padding: 26px 20px 24px;
+      }
+
+      .card-title {
+        font-size: 22px;
+        letter-spacing: 2px;
+        margin-bottom: 22px;
+      }
+
+      .success-badge {
+        width: 52px;
+        height: 52px;
+        margin-bottom: 14px;
+        font-size: 24px;
+      }
+
+      .success-title {
+        margin-bottom: 10px;
+      }
+
+      .status-text {
+        font-size: 14px;
+        margin-bottom: 20px;
+      }
+
+      .field {
+        margin-bottom: 16px;
+      }
+
+      /* 设为 16px 防止 iOS Safari 聚焦时自动放大页面 */
+      .field input {
+        font-size: 16px;
+        padding: 12px 13px;
+        min-height: 46px;
+      }
+
+      .field input.has-toggle {
+        padding-right: 62px;
+      }
+
+      .toggle-password {
+        min-height: 44px;
+        font-size: 14px;
+      }
+
+      .submit-btn {
+        min-height: 48px;
+        font-size: 16px;
+      }
+
+      .countdown-box {
+        font-size: 14px;
+        padding: 13px 12px;
+      }
+    }
+
+    /* 横屏/小高度设备防裁切（成功卡片比登录卡片高，阈值放宽到 700px） */
+    @media (max-height: 700px) {
+      body {
+        justify-content: flex-start;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .alert.show,
+      .success-badge,
+      #success-view:not([hidden]),
+      .submit-btn.loading::after,
+      .submit-btn.loading .btn-text {
+        animation: none !important;
+      }
+
+      .progress-bar,
+      .bar-fill,
+      .field input,
+      .submit-btn {
+        transition: none !important;
+      }
+    }
+
+    @keyframes alert-in {
+      from { opacity: 0; transform: translateY(-4px); }
+      to { opacity: 1; transform: none; }
+    }
+
+    @keyframes shimmer {
+      from { transform: translateX(-100%); }
+      to { transform: translateX(100%); }
+    }
+
+    @keyframes text-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.68; }
+    }
+
+    @keyframes badge-pop {
+      from { opacity: 0; transform: scale(0.8); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    @keyframes view-in {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: none; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="net-canvas" aria-hidden="true"></canvas>
+  <div class="grid-overlay" aria-hidden="true"></div>
+
+  <div class="notice-bar" role="note">
+    你当前正接入本公司内部办公网络，禁止使用 VPN、代理等软件访问境外网络，你的上网记录将会被留存审计。
+  </div>
+
+  <main class="card" id="portal-card">
+    <div class="hud-corners" aria-hidden="true"></div>
+
+    <section id="login-view" aria-labelledby="login-title">
+      <h1 class="card-title" id="login-title">上网认证登陆</h1>
+
+      <div id="portal-alert" class="alert" role="alert" aria-live="assertive"></div>
+
+      <form id="auth-form" method="post" action="/api/captiveportal/access/logon/" novalidate>
+        <div class="field">
+          <label for="auth-user">用户名</label>
+          <input
+            id="auth-user"
+            name="user"
+            type="text"
+            autocomplete="username"
+            autocapitalize="none"
+            autocorrect="off"
+            spellcheck="false"
+            inputmode="text"
+            enterkeyhint="next"
+            placeholder="请输入用户名"
+            required
+          />
+        </div>
+
+        <div class="field">
+          <label for="auth-pass">密码</label>
+          <div class="input-wrap">
+            <input
+              id="auth-pass"
+              name="password"
+              type="password"
+              class="has-toggle"
+              autocomplete="current-password"
+              enterkeyhint="go"
+              placeholder="请输入密码"
+              required
+            />
+            <button
+              type="button"
+              class="toggle-password"
+              id="toggle-password"
+              aria-controls="auth-pass"
+              aria-label="显示密码"
+              aria-pressed="false"
+            >显示</button>
+          </div>
+        </div>
+
+        <button type="submit" class="submit-btn" id="submit-btn">
+          <span class="btn-text" id="btn-text">立即认证</span>
+          <span class="progress-bar" aria-hidden="true"></span>
+        </button>
+      </form>
+    </section>
+
+    <section id="success-view" aria-labelledby="success-title" hidden>
+      <div class="success-badge" aria-hidden="true">&#10003;</div>
+      <h1 class="card-title success-title" id="success-title" tabindex="-1">上网认证系统</h1>
+      <div class="status-text" role="status">身份验证已通过，网络已接入</div>
+
+      <div class="countdown-box">
+        <span id="countdown-text">将在 <strong id="countdown-seconds">5</strong> 秒后自动跳转</span>
+        <span class="target-host" id="target-host" hidden></span>
+      </div>
+
+      <div class="bar-track" id="bar-track" aria-hidden="true" hidden>
+        <div class="bar-fill" id="bar-fill"></div>
+      </div>
+
+      <button type="button" class="submit-btn action-btn" id="action-btn" hidden>立即跳转</button>
+      <p class="success-hint" id="success-hint">网络已接入，无需重复登录。</p>
+      <p class="session-note">如非本人操作，请立即断开网络并联系网络管理员。</p>
+    </section>
+  </main>
+
+  <noscript>
+    <div class="noscript-warning">本页面需要启用 JavaScript 才能完成认证并显示结果。请启用后刷新页面。</div>
+  </noscript>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /*
+       * OPNsense 26.7 Captive Portal 单文件模板。
+       * - 登录：浏览器直接 POST 相对路径 /api/captiveportal/access/logon/
+       *   表单字段固定为 user / password；lighttpd 会为 API 请求注入 zoneid 头。
+       * - 状态：POST /api/captiveportal/access/status/，clientState 为 AUTHORIZED
+       *   表示已认证。OPNsense 没有服务端“登录成功页”回调，成功视图必须由本页
+       *   JavaScript 在同一个 index.html 内切换。
+       * - 失败：API 不返回 RADIUS 具体原因，页面只显示中文通用提示，避免泄露
+       *   账号是否存在。
+       */
+      var LOGON_PATH = '/api/captiveportal/access/logon/';
+      var STATUS_PATH = '/api/captiveportal/access/status/';
+      var HTTP_PREFIX = 'http:' + '//';
+
+      var CONFIG = {
+        countdownSeconds: 5,
+        logonTimeoutMs: 20000,
+        statusTimeoutMs: 5000,
+        maxRedirectLength: 4096,
+
+        /*
+         * redirurl 安全策略（详见 README）：
+         * 1. 只允许 http/https；拒绝 javascript/data/vbscript/file/blob 等协议。
+         * 2. 拒绝带用户名/密码的 URL、控制字符和反斜杠。
+         * 3. 拒绝回环地址，并识别 Portal 自身地址；嵌套的 redirurl 最多解包 4 层，
+         *    避免认证后再次跳回登录页形成循环。
+         * 4. 默认允许任意 http/https 主机，与 OPNsense 原生行为一致；如需收紧，
+         *    在 allowedRedirectHosts 填入主机名。数组非空即启用白名单：
+         *    普通项精确匹配；以点开头的项匹配自身及子域（例如 .corp.example）。
+         *    只比较主机名，端口忽略；IPv6 可带/不带方括号，IDN 转 punycode；
+         *    IP 按字面精确匹配，不支持 CIDR。
+         * 5. OPNsense 的 redirurl 通常不带协议；裸主机按 http 处理。若目标只支持
+         *    https，自动跳转会失败，用户仍可手动访问。
+         */
+        allowedRedirectHosts: [],
+
+        /*
+         * 没有可用的 redirurl 时不默认跳转任何公网页面（原成功页默认跳百度，
+         * 已移除）。如确实需要统一进入某个内网首页，可填入完整的安全地址；
+         * 留空则成功页显示“完成”按钮，由用户关闭页面或自行访问网络。
+         */
+        fallbackHomeUrl: ''
+      };
+
+      var STATE = {
+        busy: false,
+        view: 'login',
+        target: '',
+        countdownTimer: null,
+        redirecting: false,
+        loginAttempted: false
+      };
+
+      var els = {};
+
+      function byId(id) {
+        return document.getElementById(id);
+      }
+
+      function cacheElements() {
+        els.loginView = byId('login-view');
+        els.successView = byId('success-view');
+        els.form = byId('auth-form');
+        els.user = byId('auth-user');
+        els.pass = byId('auth-pass');
+        els.togglePw = byId('toggle-password');
+        els.submit = byId('submit-btn');
+        els.btnText = byId('btn-text');
+        els.alert = byId('portal-alert');
+        els.successTitle = byId('success-title');
+        els.countdownText = byId('countdown-text');
+        els.sec = byId('countdown-seconds');
+        els.targetHost = byId('target-host');
+        els.barTrack = byId('bar-track');
+        els.barFill = byId('bar-fill');
+        els.actionBtn = byId('action-btn');
+        els.successHint = byId('success-hint');
+      }
+
+      function getQueryParam(search, name) {
+        if (!search) return '';
+        var query = search.charAt(0) === '?' ? search.slice(1) : search;
+        var parts = query.split('&');
+        for (var i = 0; i < parts.length; i++) {
+          var pair = parts[i];
+          if (!pair) continue;
+          var eq = pair.indexOf('=');
+          var rawKey = eq === -1 ? pair : pair.slice(0, eq);
+          var rawValue = eq === -1 ? '' : pair.slice(eq + 1);
+          try {
+            if (decodeURIComponent(rawKey.replace(/\+/g, ' ')) === name) {
+              return decodeURIComponent(rawValue.replace(/\+/g, ' '));
+            }
+          } catch (err) {
+            /* 跳过格式错误的参数 */
+          }
+        }
+        return '';
+      }
+
+      function toHttpUrl(value) {
+        if (typeof window.URL !== 'function') return null;
+        var candidate;
+        if (/^(?:javascript|data|vbscript|file|blob|about|filesystem|mailto|tel|intent|view-source):/i.test(value)) {
+          return null;
+        }
+        if (value.indexOf('//') === 0) {
+          candidate = window.location.protocol + value;
+        } else if (/^[^\/?#:\s]+:\d+(?:[\/?#]|$)/.test(value)) {
+          /*
+           * “主机:端口/路径”不是 URI scheme。OPNsense 原生 302 通常不
+           * 带端口，但手工参数或其他入口可能带；若按 scheme 解析会被
+           * 误判并丢弃。已知非 http(s) scheme 已在上面显式拒绝。
+           */
+          candidate = HTTP_PREFIX + value;
+        } else if (/^[a-z][a-z0-9+.-]*:/i.test(value)) {
+          candidate = value;
+        } else {
+          if (/^[\/?#]/.test(value)) return null;
+          candidate = HTTP_PREFIX + value;
+        }
+        try {
+          var url = new window.URL(candidate);
+          if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+          if (!url.hostname) return null;
+          if (url.username || url.password) return null;
+          return url;
+        } catch (err) {
+          return null;
+        }
+      }
+
+      function isLoopback(url) {
+        var host = (url.hostname || '').toLowerCase().replace(/\.$/, '');
+        if (host === 'localhost' || /\.localhost$/.test(host)) return true;
+        if (host === '0' || host === '0.0.0.0' || host === '::' || host === '[::]' ||
+            host === '::1' || host === '[::1]') {
+          return true;
+        }
+        if (/^127\./.test(host)) return true;
+
+        /*
+         * 浏览器会把 IPv4-mapped IPv6 规范化成十六进制（例如
+         * [::ffff:127.0.0.1] -> [::ffff:7f00:1]），必须解出低 32 位
+         * 再判断 127/8 或 0.0.0.0。
+         */
+        if (host.charAt(0) === '[' && host.charAt(host.length - 1) === ']') {
+          var v6 = host.slice(1, -1);
+          var mapped = /^::ffff:(.+)$/.exec(v6);
+          if (mapped) {
+            var tail = mapped[1];
+            if (/^\d+\.\d+\.\d+\.\d+$/.test(tail)) {
+              return /^127\./.test(tail) || tail === '0.0.0.0';
+            }
+            var groups = tail.split(':');
+            if (groups.length === 2) {
+              var hi = parseInt(groups[0], 16);
+              var lo = parseInt(groups[1], 16);
+              if (!isNaN(hi) && !isNaN(lo)) {
+                var firstOctet = (hi >> 8) & 0xff;
+                if (firstOctet === 127 || (hi === 0 && lo === 0)) return true;
+              }
+            }
+          }
+        }
+        return false;
+      }
+
+      function getPortalPorts() {
+        var n = parseInt(window.location.port, 10);
+        if (!isNaN(n) && n >= 8000 && n < 9000) {
+          return { primary: String(n), redirect: String(n + 1000) };
+        }
+        if (!isNaN(n) && n >= 9000 && n < 10000) {
+          return { primary: String(n - 1000), redirect: String(n) };
+        }
+        /*
+         * 反向代理或标准端口下无法从 location.port 推导 zone，按 zone 0
+         * 的 8000/9000 兜底。标准 OPNsense zone 使用 8000+zoneid 主端口
+         * 和 9000+zoneid 纯 HTTP 入口，这里已覆盖。
+         */
+        return { primary: '8000', redirect: '9000' };
+      }
+
+      function isIpLiteral(host) {
+        var h = (host || '').toLowerCase().replace(/\.$/, '');
+        if (!h) return false;
+        if (h.charAt(0) === '[' && h.charAt(h.length - 1) === ']') return true;
+        return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h);
+      }
+
+      function isPortalLike(url) {
+        var host = (url.hostname || '').toLowerCase().replace(/\.$/, '');
+        var portalHost = (window.location.hostname || '').toLowerCase().replace(/\.$/, '');
+        var port = url.port || '';
+        var portalPort = window.location.port || '';
+        var path = url.pathname || '/';
+        var pports = getPortalPorts();
+        var rootOrIndex = path === '/' || /^\/index\.html?$/i.test(path);
+
+        if (host && host === portalHost && port === portalPort) {
+          if (path === '/' || /^\/index\.html?$/i.test(path) || path.indexOf('/api/') === 0) {
+            return true;
+          }
+        }
+        /*
+         * zone N 的纯 HTTP 302 端口是 9000+N（zone 0 即 9000）；同主机
+         * 该端口任意路径都会跳回登录页。
+         */
+        if (host && host === portalHost && port === pports.redirect) return true;
+        /*
+         * 同主机 HTTP 默认端口的根/index 也是 Portal 入口。只有 http: 才把
+         * 空端口当作 80，避免把 HTTPS 443 的 Web GUI 误判成 Portal。
+         */
+        if (host && host === portalHost && rootOrIndex) {
+          if (port === '80' || (port === '' && url.protocol === 'http:')) return true;
+        }
+        /*
+         * IP/域名混用时，Portal 的主端口/302 端口上的根或 index 仍视为
+         * Portal。这会牺牲极少数“其他站点恰好监听同 zone 端口且根路径为
+         * index”的自动跳转，安全性优先；用户仍可在成功页手动打开。
+         */
+        if (rootOrIndex && (port === pports.primary || port === pports.redirect)) {
+          return true;
+        }
+        /*
+         * 嵌套跳转链：只对 Portal 可能出现的 /index.html 形态解包，且要求
+         * 同主机、同 zone 端口或 IP 字面量。普通站点的 redirurl 查询不会被
+         * 误当成 Portal 链。
+         */
+        if (/^\/index\.html?$/i.test(path) && getQueryParam(url.search, 'redirurl')) {
+          if (host === portalHost || port === pports.primary || port === pports.redirect || isIpLiteral(host)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function parseRedirect(raw) {
+        if (typeof raw !== 'string') return null;
+        var value = raw.replace(/^\s+|\s+$/g, '');
+        for (var depth = 0; depth < 5; depth++) {
+          if (!value || value.length > CONFIG.maxRedirectLength) return null;
+          if (/[\\\u0000-\u001f\u007f]/.test(value)) return null;
+          var url = toHttpUrl(value);
+          if (!url) return null;
+          if (isPortalLike(url)) {
+            var inner = getQueryParam(url.search, 'redirurl');
+            if (!inner) return null;
+            value = inner.replace(/^\s+|\s+$/g, '');
+            continue;
+          }
+          if (isLoopback(url)) return null;
+          return url;
+        }
+        return null;
+      }
+
+      function normalizeHostForMatch(value) {
+        var h = String(value || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+        if (!h) return '';
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(h)) {
+          try {
+            h = new window.URL(h).hostname.toLowerCase();
+          } catch (err) {
+            return '';
+          }
+        }
+        var leadingDot = false;
+        if (h.charAt(0) === '.') {
+          leadingDot = true;
+          h = h.slice(1);
+        }
+        if (!h) return '';
+        /* 裸 IPv6 需要补方括号才能被 URL 解析。 */
+        if (h.charAt(0) !== '[' && h.indexOf(':') !== -1 && h.indexOf('.') === -1) {
+          h = '[' + h + ']';
+        }
+        try {
+          var parsed = new window.URL(HTTP_PREFIX + h);
+          if (parsed.hostname) h = parsed.hostname.toLowerCase();
+        } catch (err) {
+          /* 保持原值，后续比较通常不会命中。 */
+        }
+        if (h.charAt(0) === '[' && h.charAt(h.length - 1) === ']') {
+          h = h.slice(1, -1);
+        }
+        h = h.replace(/\.$/, '');
+        return (leadingDot ? '.' : '') + h;
+      }
+
+      function hostAllowed(url) {
+        var list = CONFIG.allowedRedirectHosts;
+        if (!list || list.length === 0) return true;
+        var host = normalizeHostForMatch(url.hostname);
+        for (var i = 0; i < list.length; i++) {
+          var entry = normalizeHostForMatch(list[i]);
+          if (!entry) continue;
+          if (entry.charAt(0) === '.') {
+            if (host === entry.slice(1) || host.slice(-entry.length) === entry) return true;
+          } else if (host === entry) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function resolveTarget(raw) {
+        var url = parseRedirect(raw);
+        if (url && hostAllowed(url)) return url.href;
+        if (CONFIG.fallbackHomeUrl) {
+          var fallback = parseRedirect(CONFIG.fallbackHomeUrl);
+          if (fallback && hostAllowed(fallback)) return fallback.href;
+        }
+        return '';
+      }
+
+      function displayTarget(href) {
+        try {
+          return new window.URL(href).host || '';
+        } catch (err) {
+          return '';
+        }
+      }
+
+      function encodeForm(params) {
+        var parts = [];
+        for (var key in params) {
+          if (Object.prototype.hasOwnProperty.call(params, key)) {
+            parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(String(params[key])));
+          }
+        }
+        return parts.join('&');
+      }
+
+      function requestJson(path, params, timeoutMs) {
+        return new Promise(function (resolve, reject) {
+          if (typeof window.fetch !== 'function') {
+            reject(new Error('fetch unavailable'));
+            return;
+          }
+
+          var settled = false;
+          var timer = null;
+          var controller = null;
+
+          function finish(callback, value) {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) {
+              window.clearTimeout(timer);
+              timer = null;
+            }
+            callback(value);
+          }
+
+          if (typeof window.AbortController === 'function') {
+            controller = new window.AbortController();
+          }
+
+          timer = window.setTimeout(function () {
+            if (controller) {
+              try { controller.abort(); } catch (err) {}
+            }
+            finish(reject, new Error('timeout'));
+          }, timeoutMs);
+
+          var options = {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+              'Accept': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: encodeForm(params || {})
+          };
+          if (controller) options.signal = controller.signal;
+
+          var request;
+          try {
+            request = window.fetch(path, options);
+          } catch (err) {
+            finish(reject, err);
+            return;
+          }
+
+          request.then(function (response) {
+            return response.text().then(function (text) {
+              if (!response.ok) {
+                var httpError = new Error('http ' + response.status);
+                httpError.httpStatus = response.status;
+                throw httpError;
+              }
+              if (!text || !text.replace(/^\s+|\s+$/g, '')) {
+                throw new Error('empty response');
+              }
+              try {
+                return JSON.parse(text);
+              } catch (parseError) {
+                throw new Error('invalid response');
+              }
+            });
+          }).then(function (data) {
+            finish(resolve, data);
+          }).catch(function (err) {
+            finish(reject, err);
+          });
+        });
+      }
+
+      function isAuthorized(data) {
+        return !!(data && String(data.clientState || '').toUpperCase() === 'AUTHORIZED');
+      }
+
+      function isNotAuthorized(data) {
+        return !!(data && String(data.clientState || '').toUpperCase() === 'NOT_AUTHORIZED');
+      }
+
+      function delay(ms) {
+        return new Promise(function (resolve) {
+          window.setTimeout(resolve, ms);
+        });
+      }
+
+      function confirmAuthorized() {
+        return delay(500).then(function () {
+          return requestJson(STATUS_PATH, { user: '', password: '' }, CONFIG.statusTimeoutMs);
+        }).then(function (data) {
+          return isAuthorized(data);
+        }).catch(function () {
+          return false;
+        });
+      }
+
+      function checkExistingSession() {
+        requestJson(STATUS_PATH, { user: '', password: '' }, CONFIG.statusTimeoutMs).then(function (data) {
+          /*
+           * 只接受“用户尚未提交登录”时的状态结果。一旦用户真正发起登录，
+           * 必须让本次登录请求的结果决定页面状态；迟到的、基于旧 IP 会话的
+           * AUTHORIZED 不能抢先显示成功或中止实际认证。
+           */
+          if (STATE.view === 'login' && !STATE.busy && !STATE.loginAttempted && isAuthorized(data)) {
+            showSuccess();
+          }
+        }).catch(function () {
+          /* 状态查询失败时停留在登录页，不显示误导性错误。 */
+        });
+      }
+
+      function setBusy(busy) {
+        STATE.busy = busy;
+        if (!els.submit) return;
+        els.submit.disabled = busy;
+        if (busy) {
+          els.submit.classList.add('loading');
+        } else {
+          els.submit.classList.remove('loading');
+        }
+        els.btnText.textContent = busy ? '验证中...' : '立即认证';
+        els.form.setAttribute('aria-busy', busy ? 'true' : 'false');
+        els.user.disabled = busy;
+        els.pass.disabled = busy;
+        els.togglePw.disabled = busy;
+      }
+
+      function showError(message) {
+        if (!els.alert) return;
+        els.alert.textContent = message;
+        els.alert.classList.add('show');
+      }
+
+      function hideError() {
+        if (!els.alert) return;
+        els.alert.classList.remove('show');
+        els.alert.textContent = '';
+      }
+
+      function failLogin(message) {
+        setBusy(false);
+        if (els.pass) {
+          els.pass.value = '';
+          try { els.pass.focus(); } catch (err) {}
+        }
+        showError(message);
+      }
+
+      function messageForError(error) {
+        if (error && error.httpStatus >= 500) {
+          return '认证服务暂时不可用，请稍后重试或联系网络管理员。';
+        }
+        return '无法连接认证服务，请稍后重试。';
+      }
+
+      function onLoginSubmit(event) {
+        /* 阻止原生整页 POST，但紧接着真实调用 OPNsense API；不是预览假提交。 */
+        event.preventDefault();
+        if (STATE.busy || STATE.view !== 'login') return;
+
+        hideError();
+        var username = els.user.value.replace(/^\s+|\s+$/g, '');
+        var password = els.pass.value;
+
+        if (!username || !password) {
+          if (!username) {
+            els.user.focus();
+          } else {
+            els.pass.focus();
+          }
+          showError('请输入用户名和密码。');
+          return;
+        }
+
+        STATE.loginAttempted = true;
+        setBusy(true);
+        requestJson(LOGON_PATH, { user: username, password: password }, CONFIG.logonTimeoutMs).then(function (data) {
+          if (STATE.view !== 'login') return;
+          if (isAuthorized(data)) {
+            showSuccess();
+            return;
+          }
+          if (isNotAuthorized(data)) {
+            failLogin('认证失败，请检查用户名和密码后重试。');
+            return;
+          }
+          return confirmAuthorized().then(function (authorized) {
+            if (STATE.view !== 'login') return;
+            if (authorized) {
+              showSuccess();
+            } else {
+              failLogin('无法连接认证服务，请稍后重试。');
+            }
+          });
+        }).catch(function (error) {
+          if (STATE.view !== 'login') return;
+          return confirmAuthorized().then(function (authorized) {
+            if (STATE.view !== 'login') return;
+            if (authorized) {
+              showSuccess();
+            } else {
+              failLogin(messageForError(error));
+            }
+          });
+        });
+      }
+
+      function togglePassword() {
+        var reveal = els.pass.type === 'password';
+        els.pass.type = reveal ? 'text' : 'password';
+        els.togglePw.textContent = reveal ? '隐藏' : '显示';
+        els.togglePw.setAttribute('aria-label', reveal ? '隐藏密码' : '显示密码');
+        els.togglePw.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+        try { els.pass.focus(); } catch (err) {}
+      }
+
+      function stopCountdown() {
+        if (STATE.countdownTimer !== null) {
+          window.clearInterval(STATE.countdownTimer);
+          STATE.countdownTimer = null;
+        }
+      }
+
+      function goToTarget() {
+        if (!STATE.target || STATE.redirecting) return;
+        stopCountdown();
+        STATE.redirecting = true;
+        window.setTimeout(function () {
+          /*
+           * 正常情况下页面已经开始导航并卸载；若浏览器扩展/策略静默拦截，
+           * 页面仍在这里，恢复按钮可用性，避免“立即跳转”变成死按钮。
+           */
+          if (STATE.view === 'success') {
+            STATE.redirecting = false;
+            if (els.countdownText) {
+              els.countdownText.textContent = '如果页面没有跳转，请点击“立即跳转”。';
+            }
+            if (els.successHint) {
+              els.successHint.textContent = '目标站点可能不允许自动跳转，请手动打开。';
+            }
+          }
+        }, 1500);
+        try {
+          window.location.replace(STATE.target);
+        } catch (err) {
+          STATE.redirecting = false;
+          if (els.countdownText) {
+            els.countdownText.textContent = '自动跳转未生效，请点击“立即跳转”。';
+          }
+          if (els.successHint) {
+            els.successHint.textContent = '如果仍无法跳转，请手动在地址栏打开目标站点。';
+          }
+        }
+      }
+
+      function startCountdown() {
+        if (!STATE.target || STATE.countdownTimer !== null || STATE.redirecting) return;
+        var totalMs = Math.max(1, CONFIG.countdownSeconds) * 1000;
+        var startedAt = Date.now();
+        var finished = false;
+
+        function tick() {
+          if (STATE.view !== 'success' || STATE.redirecting) return;
+          var elapsed = Date.now() - startedAt;
+          var remaining = Math.max(0, totalMs - elapsed);
+          var percent = Math.min(100, (elapsed / totalMs) * 100);
+
+          if (els.barFill) els.barFill.style.width = percent.toFixed(1) + '%';
+          if (els.sec) els.sec.textContent = String(Math.max(0, Math.ceil(remaining / 1000)));
+
+          if (remaining <= 0 && !finished) {
+            finished = true;
+            stopCountdown();
+            if (els.barFill) els.barFill.style.width = '100%';
+            if (els.countdownText) els.countdownText.textContent = '正在进入网络...';
+            goToTarget();
+          }
+        }
+
+        STATE.countdownTimer = window.setInterval(tick, 100);
+        tick();
+      }
+
+      function showSuccess() {
+        if (STATE.view === 'success') return;
+        STATE.view = 'success';
+        hideError();
+        setBusy(false);
+        if (els.pass) els.pass.value = '';
+        if (els.loginView) els.loginView.hidden = true;
+        if (els.successView) els.successView.hidden = false;
+        document.title = '认证成功 - 上网认证系统';
+
+        if (STATE.target) {
+          if (els.targetHost) {
+            els.targetHost.hidden = false;
+            els.targetHost.textContent = '目标站点：' + displayTarget(STATE.target);
+          }
+          if (els.actionBtn) {
+            els.actionBtn.hidden = false;
+            els.actionBtn.textContent = '立即跳转';
+          }
+          if (els.barTrack) els.barTrack.hidden = false;
+          if (els.successHint) {
+            els.successHint.textContent = '如果不想等待，可点击“立即跳转”。';
+          }
+          startCountdown();
+        } else {
+          if (els.countdownText) {
+            els.countdownText.textContent = '认证成功，可关闭此页面或直接访问网络。';
+          }
+          if (els.targetHost) els.targetHost.hidden = true;
+          if (els.actionBtn) {
+            els.actionBtn.hidden = false;
+            els.actionBtn.textContent = '完成';
+          }
+          if (els.barTrack) els.barTrack.hidden = true;
+          if (els.successHint) {
+            els.successHint.textContent = '网络已接入，无需重复登录。';
+          }
+        }
+
+        try { els.successTitle.focus(); } catch (err) {}
+      }
+
+      function onActionClick() {
+        if (STATE.target) {
+          goToTarget();
+          return;
+        }
+        if (els.successHint) els.successHint.textContent = '正在尝试关闭页面...';
+        try { window.close(); } catch (err) {}
+        window.setTimeout(function () {
+          if (STATE.view === 'success' && els.successHint) {
+            els.successHint.textContent = '如果页面未自动关闭，请手动关闭此标签页；网络已接入。';
+          }
+        }, 400);
+      }
+
+      function bindEvents() {
+        els.form.addEventListener('submit', onLoginSubmit);
+        els.togglePw.addEventListener('click', togglePassword);
+        els.actionBtn.addEventListener('click', onActionClick);
+        els.user.addEventListener('input', hideError);
+        els.pass.addEventListener('input', hideError);
+      }
+
+      function startParticles() {
+        var canvas = byId('net-canvas');
+        if (!canvas || typeof canvas.getContext !== 'function') return;
+        var ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        var reduceMotion = false;
+        try {
+          reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        } catch (err) {}
+
+        var raf = window.requestAnimationFrame || function (callback) {
+          return window.setTimeout(callback, 16);
+        };
+
+        var width = 0;
+        var height = 0;
+        var linkDist = 130;
+        var particles = [];
+        var resizeTimer = null;
+        var dpr = 1;
+
+        function resize() {
+          /*
+           * reduced-motion 只降低渲染负担，不冻结背景：
+           * 降低 DPR、粒子数和连线距离，粒子仍然持续运动。
+           */
+          dpr = Math.min(window.devicePixelRatio || 1, reduceMotion ? 1.25 : 2);
+          width = window.innerWidth;
+          height = window.innerHeight;
+          canvas.width = Math.max(1, Math.round(width * dpr));
+          canvas.height = Math.max(1, Math.round(height * dpr));
+          if (typeof ctx.setTransform === 'function') {
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          }
+
+          var area = width * height;
+          var small = width <= 480;
+          var maxCount = small ? 28 : (width <= 1024 ? 50 : 72);
+          var count = Math.max(16, Math.min(maxCount, Math.floor(area / (small ? 22000 : 18000))));
+          linkDist = small ? 100 : 130;
+          if (reduceMotion) {
+            count = Math.max(10, Math.round(count * 0.6));
+            linkDist = small ? 90 : 110;
+          }
+          particles = [];
+
+          var speed = reduceMotion ? 0.38 : 0.55;
+          for (var i = 0; i < count; i++) {
+            particles.push({
+              x: Math.random() * width,
+              y: Math.random() * height,
+              vx: (Math.random() - 0.5) * speed,
+              vy: (Math.random() - 0.5) * speed,
+              r: Math.random() * 1.6 + 0.9
+            });
+          }
+        }
+
+        function draw() {
+          ctx.clearRect(0, 0, width, height);
+
+          for (var i = 0; i < particles.length; i++) {
+            var p = particles[i];
+            p.x += p.vx;
+            p.y += p.vy;
+            if (p.x < 0 || p.x > width) p.vx *= -1;
+            if (p.y < 0 || p.y > height) p.vy *= -1;
+
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.72)';
+            ctx.fill();
+
+            for (var j = i + 1; j < particles.length; j++) {
+              var q = particles[j];
+              var dx = p.x - q.x;
+              var dy = p.y - q.y;
+              var dist = Math.sqrt(dx * dx + dy * dy);
+              if (dist < linkDist) {
+                ctx.beginPath();
+                ctx.moveTo(p.x, p.y);
+                ctx.lineTo(q.x, q.y);
+                ctx.strokeStyle = 'rgba(56, 189, 248, ' + ((1 - dist / linkDist) * 0.28).toFixed(3) + ')';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+              }
+            }
+          }
+
+          raf(draw);
+        }
+
+        function onResize() {
+          if (resizeTimer) window.clearTimeout(resizeTimer);
+          resizeTimer = window.setTimeout(function () {
+            resize();
+          }, 150);
+        }
+
+        window.addEventListener('resize', onResize);
+        resize();
+        raf(draw);
+      }
+
+      function init() {
+        cacheElements();
+        var raw = '';
+        try {
+          raw = getQueryParam(window.location.search, 'redirurl');
+        } catch (err) {}
+        try {
+          STATE.target = resolveTarget(raw);
+        } catch (err) {
+          STATE.target = '';
+        }
+        bindEvents();
+        try {
+          startParticles();
+        } catch (err) {}
+        checkExistingSession();
+        document.documentElement.setAttribute('data-portal-ready', '1');
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

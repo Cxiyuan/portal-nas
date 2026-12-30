@@ -80,6 +80,17 @@ The pagination `total` counts the event table directly when no `account`/`identi
 {
   "account": "alice",
   "ips": [{ "ip": "192.0.2.31", "first": "...", "last": "...", "sessions": 2 }],
+  "online": {
+    "count": 1,
+    "ips": [
+      {
+        "ip": "192.0.2.31",
+        "sessions": 1,
+        "firstSeen": "...",
+        "lastSeen": "..."
+      }
+    ]
+  },
   "topDomains": [{ "domain": "example.com", "count": 123 }],
   "eventCounts": { "dns": 1000, "tls": 500, "http": 2, "quic": 80 },
   "sessions": []
@@ -87,6 +98,74 @@ The pagination `total` counts the event table directly when no `account`/`identi
 ```
 
 `topDomains` uses the same connection-based definition as Overview (successful HTTP Host, established TLS SNI, observed QUIC SNI).
+
+`online` is the current state, not the selected time range: only
+`auth_sessions_current` rows with `end_ts IS NULL`, `principal_type = 'user'`,
+and the exact account are included. `count` is the number of unique open
+session IDs (a multi-IP session counts once); each `ips[]` item groups the
+open rows by `client_ip`. `lastSeen` is the collector's `updated_ts`, not
+packet activity. When the account is offline `count` is `0` and `ips` is
+empty; historical IPs remain only in `ips`.
+
+### Force disconnect
+
+`POST /api/accounts/{account}/disconnect` (admin only, same-origin)
+
+```json
+{ "scope": "account" }
+```
+
+```json
+{ "scope": "ip", "ip": "192.0.2.31" }
+```
+
+The server re-reads the account's currently open user sessions, verifies that
+an IP-scoped target belongs to the account, and calls the OPNsense Captive
+Portal API. OPNsense 26.7 accepts only a form `sessionId` on
+`POST /api/captiveportal/session/disconnect/{zoneid}` (the path zone is
+deprecated), so an IP is resolved to its current session IDs server-side. A
+roaming/dual-stack session can therefore disconnect all of its IPs. Sessions
+already gone from OPNsense return `terminateCause=UNKNOWN` and are reported as
+`alreadyOffline`, not as an error, so retries are idempotent. The route never
+writes `radacct`; the collector's existing reaper closes stale
+ClickHouse/RADIUS rows on its next polls.
+
+`200` means every targeted session is down or already offline. `207` means
+some sessions failed while others succeeded. `502` means no target could be
+confirmed and includes an `error` + `details`; `404` means the IP has never
+belonged to the account. Successful responses have this shape:
+
+```json
+{
+  "ok": true,
+  "account": "alice",
+  "scope": "ip",
+  "ip": "192.0.2.31",
+  "results": [
+    {
+      "ip": "192.0.2.31",
+      "sessions": 1,
+      "disconnectedSessions": 1,
+      "alreadyOfflineSessions": 0,
+      "failedSessions": 0,
+      "status": "disconnected"
+    }
+  ],
+  "disconnectedSessions": 1,
+  "alreadyOfflineSessions": 0,
+  "failedSessions": 0,
+  "generatedAt": "..."
+}
+```
+
+`status` is one of `disconnected`, `already_offline`, `partial`, `failed`,
+`not_online`. Every authenticated admin request (including rejected/failed
+ones) writes `account.force_disconnect` to the audit log with scope, target
+IPs, counts, and per-IP results. Secrets are never returned.
+
+> The web container (`audit-web`) must be able to reach the OPNsense base URL.
+> `OPNSENSE_ZONE_ID` defaults to `0`; `OPNSENSE_VERIFY_TLS=false` is needed for
+> the project's self-signed OPNsense certificate, matching the collector.
 
 ## Admin: RADIUS users
 
@@ -118,7 +197,7 @@ instead of returning 400, and the full replace clears the orphan
 ## Admin: audit log
 
 - `GET /api/admin/audit-log?page=&pageSize=` — read-only audit trail (admin only).
-- Records: login success/failure, logout, settings updates, RADIUS user CRUD, ops-agent apply actions.
+- Records: login success/failure, logout, settings updates, RADIUS user CRUD, account force disconnect (`account.force_disconnect`), ops-agent apply actions.
 - Audit writes are best-effort: the mutation has already committed when the row is written. If the insert fails, the API still returns success and adds `X-Audit-Log: failed`; the failure is logged as structured JSON (`[audit] write failed`). Audit rows can therefore be lost during a MariaDB outage — monitor the web container log.
 
 ## Admin: settings

@@ -1,10 +1,15 @@
 import type {
   AccountDetailResponse,
   AccountIpHistory,
+  AccountOnline,
 } from "../../types";
 import type { ResolvedRange } from "../../ranges";
-import { cached, QUERY_CACHE_TTL_MS } from "../cache";
-import { chJson, chTable } from "../clickhouse";
+import {
+  cached,
+  invalidateCachePrefix,
+  QUERY_CACHE_TTL_MS,
+} from "../cache";
+import { chJson, chTable, type ClickHouseParams } from "../clickhouse";
 import {
   getResolvedEventCounts,
   getResolvedEventTimeline,
@@ -64,6 +69,113 @@ async function accountIps(
   }));
 }
 
+interface RawOnlineIpRow {
+  ip: string;
+  session_ids: string[];
+  first_ms: string | number;
+  last_ms: string | number;
+}
+
+export interface AccountOnlineTarget {
+  ip: string;
+  sessionIds: string[];
+  firstSeen: string;
+  lastSeen: string;
+}
+
+/**
+ * Open user sessions for one account, grouped by client IP. Device (MAC/MAB)
+ * rows are excluded so a force-disconnect never takes down unrelated devices.
+ * A roaming/dual-stack session may appear under several IPs; callers must
+ * deduplicate `sessionIds` when counting sessions.
+ */
+async function accountOnlineTargets(
+  account: string,
+  ip?: string,
+): Promise<AccountOnlineTarget[]> {
+  const params: ClickHouseParams = { account };
+  let ipFilter = "";
+  if (ip) {
+    ipFilter = "AND client_ip = {ip:String}";
+    params.ip = ip;
+  }
+
+  const rows = await chJson<RawOnlineIpRow>(
+    `SELECT
+        client_ip AS ip,
+        groupUniqArray(session_id) AS session_ids,
+        toUnixTimestamp64Milli(min(start_ts)) AS first_ms,
+        toUnixTimestamp64Milli(max(updated_ts)) AS last_ms
+       FROM ${chTable("auth_sessions_current")}
+      WHERE account = {account:String}
+        AND principal_type = 'user'
+        AND end_ts IS NULL
+        AND client_ip != ''
+        AND session_id != ''
+        ${ipFilter}
+      GROUP BY client_ip
+      ORDER BY last_ms DESC, ip ASC`,
+    params,
+  );
+
+  return rows.map((row) => ({
+    ip: row.ip,
+    sessionIds: Array.isArray(row.session_ids) ? row.session_ids : [],
+    firstSeen: isoFromMs(row.first_ms) ?? "",
+    lastSeen: isoFromMs(row.last_ms) ?? "",
+  }));
+}
+
+export async function getAccountOnline(account: string): Promise<AccountOnline> {
+  const targets = await accountOnlineTargets(account);
+  const sessionIds = new Set<string>();
+  for (const target of targets) {
+    for (const sessionId of target.sessionIds) {
+      sessionIds.add(sessionId);
+    }
+  }
+
+  return {
+    count: sessionIds.size,
+    ips: targets.map((target) => ({
+      ip: target.ip,
+      sessions: target.sessionIds.length,
+      firstSeen: target.firstSeen,
+      lastSeen: target.lastSeen,
+    })),
+  };
+}
+
+/** Fresh read used by the disconnect endpoint; never served from the cache. */
+export async function getAccountOnlineTargets(
+  account: string,
+  ip?: string,
+): Promise<AccountOnlineTarget[]> {
+  return accountOnlineTargets(account, ip);
+}
+
+/** Whether the account ever had a user session on this IP (history only). */
+export async function accountHasIpHistory(
+  account: string,
+  ip: string,
+): Promise<boolean> {
+  const rows = await chJson<{ present: number }>(
+    `SELECT 1 AS present
+       FROM ${chTable("auth_sessions_current")}
+      WHERE account = {account:String}
+        AND principal_type = 'user'
+        AND client_ip = {ip:String}
+      LIMIT 1`,
+    { account, ip },
+  );
+  return rows.length > 0;
+}
+
+/** Drop cached account detail payloads after a force-disconnect mutation. */
+export function invalidateAccountDetail(account: string): void {
+  invalidateCachePrefix(`account:${account}:`);
+}
+
 async function accountSessions(
   account: string,
   range: ResolvedRange,
@@ -117,15 +229,23 @@ async function computeAccountDetail(
     account,
   };
 
-  const [eventCounts, topDomains, timeline, ips, rawSessions, sessionTotal] =
-    await Promise.all([
-      getResolvedEventCounts(filters),
-      getResolvedTopDomains(filters, 10),
-      getResolvedEventTimeline(filters),
-      accountIps(account, range),
-      accountSessions(account, range),
-      accountSessionTotal(account, range),
-    ]);
+  const [
+    eventCounts,
+    topDomains,
+    timeline,
+    ips,
+    online,
+    rawSessions,
+    sessionTotal,
+  ] = await Promise.all([
+    getResolvedEventCounts(filters),
+    getResolvedTopDomains(filters, 10),
+    getResolvedEventTimeline(filters),
+    accountIps(account, range),
+    getAccountOnline(account),
+    accountSessions(account, range),
+    accountSessionTotal(account, range),
+  ]);
 
   const sessions = rawSessions.map(mapSessionRow);
   const eventsTotal = Object.values(eventCounts).reduce(
@@ -137,6 +257,7 @@ async function computeAccountDetail(
     account,
     range: { from: range.fromIso, to: range.toIso },
     ips,
+    online,
     topDomains,
     eventCounts,
     sessions,

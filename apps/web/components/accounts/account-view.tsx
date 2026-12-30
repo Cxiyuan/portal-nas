@@ -13,6 +13,7 @@ import {
   Zap,
 } from "lucide-react";
 
+import { AccountOnlineCard } from "@/components/accounts/account-online-card";
 import { EventTrendChart } from "@/components/charts/event-trend-chart";
 import { TopDomainsChart } from "@/components/charts/top-domains-chart";
 import { CopyButton } from "@/components/copy-button";
@@ -55,10 +56,16 @@ import {
   formatRelative,
 } from "@/lib/format";
 import { RANGE_OPTIONS, rangeLabel } from "@/lib/range-options";
-import type { AccountDetailResponse } from "@/lib/types";
+import type { AccountDetailResponse, Role } from "@/lib/types";
 import { initials } from "@/lib/utils";
 
-export function AccountView({ account }: { account: string }) {
+export function AccountView({
+  account,
+  role,
+}: {
+  account: string;
+  role: Role;
+}) {
   const [range, setRange] = useState("7d");
   const url = useMemo(
     () =>
@@ -124,6 +131,7 @@ export function AccountView({ account }: { account: string }) {
       {!data && !error ? (
         <div className="flex flex-col gap-6">
           <Skeleton className="h-[132px] rounded-xl" />
+          <Skeleton className="h-[220px] rounded-xl" />
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {Array.from({ length: 4 }).map((_, index) => (
               <Skeleton key={index} className="h-[118px] rounded-xl" />
@@ -192,6 +200,16 @@ export function AccountView({ account }: { account: string }) {
               </div>
             </CardContent>
           </Card>
+
+          <AccountOnlineCard
+            key={account}
+            account={account}
+            online={data.online}
+            generatedAt={data.generatedAt}
+            lastUpdatedAt={lastUpdatedAt}
+            canManage={role === "admin"}
+            onRefresh={refresh}
+          />
 
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <Card>

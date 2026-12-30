@@ -462,3 +462,84 @@ export async function getRadiusTimeoutDefaults(): Promise<RadiusTimeoutDefaults>
     interimInterval: read("radius.interimInterval", "300", 3600),
   };
 }
+
+export interface OpnsenseApiConfig {
+  baseUrl: string;
+  apiKey: string;
+  apiSecret: string;
+  zoneId: number;
+  verifyTls: boolean;
+}
+
+function envInteger(
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    return fallback;
+  }
+  return value;
+}
+
+function envBoolean(name: string, fallback: boolean): boolean {
+  const raw = process.env[name]?.trim().toLowerCase();
+  if (!raw) return fallback;
+  if (["1", "true", "yes", "on"].includes(raw)) return true;
+  if (["0", "false", "no", "off"].includes(raw)) return false;
+  return fallback;
+}
+
+/**
+ * Server-only OPNsense credentials for mutations (force disconnect).
+ * Values saved in the settings UI win over the environment fallbacks.
+ * Never return this object from an API route.
+ */
+export async function getOpnsenseApiConfig(): Promise<OpnsenseApiConfig> {
+  const stored = await readStoredSettings();
+  const read = (key: string, envName: string): string => {
+    const storedValue = (stored.get(key) ?? "").trim();
+    if (storedValue) return storedValue;
+    return (process.env[envName] ?? "").trim();
+  };
+
+  const baseUrl = read("opnsense.baseUrl", "OPNSENSE_URL");
+  const apiKey = read("opnsense.apiKey", "OPNSENSE_API_KEY");
+  const apiSecret = read("opnsense.apiSecret", "OPNSENSE_API_SECRET");
+
+  if (!baseUrl) {
+    throw new HttpError(503, "尚未配置 OPNsense 地址");
+  }
+  if (!apiKey || !apiSecret) {
+    throw new HttpError(503, "尚未配置 OPNsense API 凭据");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new HttpError(503, "OPNsense 地址无效");
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new HttpError(503, "OPNsense 地址必须是有效的 http(s) 地址");
+  }
+
+  return {
+    baseUrl,
+    apiKey,
+    apiSecret,
+    zoneId: envInteger("OPNSENSE_ZONE_ID", 0, 0, 65535),
+    // The project's OPNsense uses a self-signed certificate by default;
+    // deployments set OPNSENSE_VERIFY_TLS=false like the collector does.
+    verifyTls: envBoolean("OPNSENSE_VERIFY_TLS", true),
+  };
+}

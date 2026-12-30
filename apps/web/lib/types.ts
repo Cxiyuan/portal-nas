@@ -112,16 +112,66 @@ export interface AccountIpHistory {
   sessions: number;
 }
 
+export interface AccountOnlineIp {
+  ip: string;
+  /** Number of open sessions currently using this IP. */
+  sessions: number;
+  firstSeen: string;
+  lastSeen: string;
+}
+
+export interface AccountOnline {
+  /** Unique open session IDs for the account (a multi-IP session counts once). */
+  count: number;
+  ips: AccountOnlineIp[];
+}
+
 export interface AccountDetailResponse {
   account: string;
   range: { from: string; to: string };
   ips: AccountIpHistory[];
+  /** Currently open user sessions, never historical IPs. */
+  online: AccountOnline;
   /** Same connection-based definition as Overview topDomains. */
   topDomains: DomainCount[];
   eventCounts: Record<EventType, number>;
   sessions: SessionItem[];
   timeline: TrendPoint[];
   totals: { events: number; sessions: number };
+  generatedAt: string;
+}
+
+export type AccountDisconnectScope = "account" | "ip";
+
+export type AccountDisconnectTargetStatus =
+  | "disconnected"
+  | "already_offline"
+  | "partial"
+  | "failed"
+  | "not_online";
+
+export interface AccountDisconnectTargetResult {
+  ip: string;
+  sessions: number;
+  disconnectedSessions: number;
+  alreadyOfflineSessions: number;
+  failedSessions: number;
+  status: AccountDisconnectTargetStatus;
+  error?: string;
+}
+
+export interface AccountDisconnectResponse {
+  ok: boolean;
+  account: string;
+  scope: AccountDisconnectScope;
+  ip: string | null;
+  results: AccountDisconnectTargetResult[];
+  /** Unique sessions confirmed disconnected (not a sum of per-IP rows). */
+  disconnectedSessions: number;
+  /** Unique sessions OPNsense already no longer knew about. */
+  alreadyOfflineSessions: number;
+  failedSessions: number;
+  message?: string;
   generatedAt: string;
 }
 

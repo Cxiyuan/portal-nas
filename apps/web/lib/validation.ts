@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 import { z } from "zod";
 
 import {
@@ -86,6 +88,23 @@ export const sessionsQuerySchema = z.object({
 export const accountQuerySchema = z.object({ ...timeFields });
 
 export const accountParamSchema = z.string().min(1).max(128);
+
+export const accountDisconnectSchema = z.discriminatedUnion("scope", [
+  z.object({ scope: z.literal("account") }),
+  z.object({
+    scope: z.literal("ip"),
+    ip: z
+      .string()
+      .trim()
+      .min(1, "请输入 IP 地址")
+      .max(64, "IP 地址过长")
+      .refine((value) => isIP(value) !== 0, "IP 地址格式无效"),
+  }),
+]);
+
+export type AccountDisconnectInput = z.infer<
+  typeof accountDisconnectSchema
+>;
 
 export const loginSchema = z.object({
   username: z.string().trim().min(1, "请输入用户名").max(128),

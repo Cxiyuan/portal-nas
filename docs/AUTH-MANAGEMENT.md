@@ -197,6 +197,31 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
   记录（用于事件核对，不代表用户真实下线原因）。
 - 探测结果缓存 10 秒，避免健康页 15 秒轮询或并发请求打爆 `radtest`。
 
+### 4.6 账号实时在线与强制下线
+
+- 账号详情页的深色卡片下方展示 `auth_sessions_current` 中该账号当前
+  `end_ts IS NULL`、`principal_type='user'` 的会话，按客户端 IP 聚合；
+  `count` 按唯一 `session_id` 计数，`lastSeen` 取采集器的 `updated_ts`。
+  该数据随账号详情现有的 10 秒轮询更新，不新增高频请求；历史 IP 只保留
+  在“IP 历史”表，不会被当作在线。
+- 账号级“全部下线”注销该账号当前所有在线会话；IP 级“下线”只注销该 IP
+  关联的会话。仅 `admin` 显示/执行，`auditor` 只读；服务端同样强制
+  `requireAdminSession` + `assertSameOrigin`。
+- OPNsense 26.7 的 `POST /api/captiveportal/session/disconnect/{zoneid}`
+  只接受表单 `sessionId`（`zoneid` 路径参数已废弃，不再参与下线），所以
+  IP 级操作先在 ClickHouse 中解析该 IP 的 `session_id`，再逐个调用。
+  同一会话若有多个漫游/双栈 IP，会一并下线。
+- 已下线/不存在的会话返回 `terminateCause=UNKNOWN`，按“已离线”处理，
+  重复操作不会 500。OPNsense 调用失败时不会报告成功；账号级会汇总
+  `disconnected` / `alreadyOffline` / `failed` 并返回 207（部分失败）或
+  502（全部失败）。
+- 每次管理员请求（含校验失败、部分失败）写审计日志
+  `account.force_disconnect`，记录 `scope`（account/ip）、目标 IP 列表、
+  唯一会话计数和逐 IP 结果；不记录 API 密钥。
+- Web 不直接改 `radacct`；强制下线后由采集器下一轮轮询把门户已消失的
+  会话关闭，现有 reaper 负责 `radacct`/ClickHouse 的最终一致。前端会对
+  已确认下线的 IP 做短暂隐藏，避免采集器同步前误显示在线。
+
 ## 5. 分阶段
 
 ### Phase 1（本次）

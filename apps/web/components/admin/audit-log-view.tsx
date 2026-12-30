@@ -53,6 +53,7 @@ const ACTION_LABELS: Record<string, string> = {
   "radius_user.create": "创建 RADIUS 用户",
   "radius_user.update": "修改 RADIUS 用户",
   "radius_user.delete": "删除 RADIUS 用户",
+  "account.force_disconnect": "强制下线账号",
   "ops.apply_zeek": "应用 Zeek 配置",
   "ops.apply_collector": "应用采集器配置",
   "ops.apply_clickhouse_ttl": "应用 ClickHouse TTL",

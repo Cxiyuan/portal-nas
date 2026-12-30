@@ -6,6 +6,13 @@ interface CacheEntry<T> {
 const MAX_ENTRIES = 200;
 const entries = new Map<string, CacheEntry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+// Bumped when a key is invalidated while a load is in flight, so the old
+// result cannot be written back into the cache after the mutation committed.
+const versions = new Map<string, number>();
+
+function versionOf(key: string): number {
+  return versions.get(key) ?? 0;
+}
 
 export const QUERY_CACHE_TTL_MS = Math.max(
   0,
@@ -33,19 +40,49 @@ export async function cached<T>(
   const pending = inflight.get(key);
   if (pending) return pending as Promise<T>;
 
+  const version = versionOf(key);
   const promise = load()
     .then((value) => {
-      if (entries.size >= MAX_ENTRIES) {
-        const oldest = entries.keys().next().value;
-        if (oldest !== undefined) entries.delete(oldest);
+      if (versionOf(key) === version) {
+        if (entries.size >= MAX_ENTRIES) {
+          const oldest = entries.keys().next().value;
+          if (oldest !== undefined) entries.delete(oldest);
+        }
+        entries.set(key, { expiresAt: Date.now() + ttlMs, value });
       }
-      entries.set(key, { expiresAt: Date.now() + ttlMs, value });
       return value;
     })
     .finally(() => {
-      inflight.delete(key);
+      // After invalidation a newer request may own the in-flight slot.
+      if (inflight.get(key) === promise) {
+        inflight.delete(key);
+      }
     });
 
   inflight.set(key, promise);
   return promise;
+}
+
+/**
+ * Drop every cached and in-flight entry whose key starts with `prefix`.
+ * Used after a mutation so the next poll cannot serve pre-mutation data.
+ */
+export function invalidateCachePrefix(prefix: string): number {
+  let removed = 0;
+
+  for (const key of Array.from(entries.keys())) {
+    if (key.startsWith(prefix)) {
+      entries.delete(key);
+      removed += 1;
+    }
+  }
+
+  for (const key of Array.from(inflight.keys())) {
+    if (!key.startsWith(prefix)) continue;
+    versions.set(key, versionOf(key) + 1);
+    inflight.delete(key);
+    removed += 1;
+  }
+
+  return removed;
 }
