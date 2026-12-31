@@ -10,6 +10,9 @@ interface Bucket {
 const WINDOW_MS = 10 * 60_000;
 // Per source IP + username. A typo-heavy user only locks that pair.
 const MAX_ATTEMPTS = 8;
+// Second-factor verification is also capped; a 6-digit code must not be
+// brute-forceable even with a valid password challenge.
+export const MAX_MFA_ATTEMPTS = 8;
 // Per real client IP across all usernames (password spraying). Skipped when
 // the peer address is unknown (see UNKNOWN_CLIENT_IP), so this bucket can
 // never turn into the old global lockout.

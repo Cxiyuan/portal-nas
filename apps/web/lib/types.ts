@@ -1,3 +1,5 @@
+import type { AssetDeviceType } from "./asset-meta";
+
 export type Role = "admin" | "auditor";
 
 export interface SessionUser {
@@ -254,6 +256,38 @@ export interface RadiusAuthLogResponse {
   pageSize: number;
 }
 
+export interface Asset {
+  mac: string;
+  assetId: string;
+  owner: string;
+  department: string;
+  deviceType: AssetDeviceType;
+  description: string;
+  updatedAt: string;
+}
+
+export interface AssetsResponse {
+  items: Asset[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface AssetImportIssue {
+  line: number;
+  message: string;
+}
+
+export interface AssetImportResponse {
+  ok: boolean;
+  /** Data rows found in the CSV (valid or not). */
+  total: number;
+  created: number;
+  updated: number;
+  errors: AssetImportIssue[];
+  error?: string;
+}
+
 export type SettingGroup =
   | "radius"
   | "zeek"
@@ -345,4 +379,52 @@ export interface ApiErrorPayload {
 
 export interface LoginResponse {
   user: SessionUser;
+}
+
+export interface LoginMfaRequiredResponse {
+  mfaRequired: true;
+  challengeExpiresAt: string;
+}
+
+export type LoginResult = LoginResponse | LoginMfaRequiredResponse;
+
+export interface MfaStatusResponse {
+  enabled: boolean;
+  setupPending: boolean;
+  recoveryCodesRemaining: number;
+  /** True when this account is the only enabled console admin. */
+  lastAdmin: boolean;
+}
+
+export interface MfaSetupResponse {
+  /** Base32 secret; returned once and never placed in a JWT. */
+  secret: string;
+  otpauthUrl: string;
+  /** PNG data URL for the otpauth QR code. */
+  qrDataUrl: string;
+}
+
+export interface MfaEnableResponse {
+  /** Recovery codes are shown exactly once; only bcrypt hashes are stored. */
+  recoveryCodes: string[];
+}
+
+export interface AdminUserItem {
+  username: string;
+  role: Role;
+  enabled: boolean;
+  mfaEnabled: boolean;
+  /** A secret exists but the first verification code has not been confirmed. */
+  mfaPending: boolean;
+  createdAt: string;
+  updatedAt: string;
+  /** The row belongs to the administrator viewing the list. */
+  self: boolean;
+}
+
+export interface AdminUsersResponse {
+  items: AdminUserItem[];
+  total: number;
+  page: number;
+  pageSize: number;
 }

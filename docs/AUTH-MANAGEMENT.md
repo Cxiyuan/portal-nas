@@ -52,12 +52,17 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
 
 系统管理
   ├─ 系统设置
+  ├─ 管理员账号      /admin/users             audit_ui.users（控制台登录账号）
+  ├─ 资产设备        /admin/assets            audit_ui.assets（打印机/设备台账）
   ├─ 审计日志
   └─ 系统健康
 ```
 
 “RADIUS 用户”页面改名为“用户管理”，从“系统管理”移入“认证管理”。
 “计费记录”不重复造页面，直接链接到会话管理的历史记录视图。
+“管理员账号”管理的是**控制台登录账号**（`audit_ui.users`），与
+`radcheck`/`radreply` 中的 RADIUS 用户完全独立；两者用户名相同也不代表
+是同一账号。
 
 ## 4. 数据与接口约定
 
@@ -222,6 +227,27 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
   会话关闭，现有 reaper 负责 `radacct`/ClickHouse 的最终一致。前端会对
   已确认下线的 IP 做短暂隐藏，避免采集器同步前误显示在线。
 
+### 4.7 控制台管理员账号与 TOTP MFA
+
+- 数据表：`audit_ui.users`。与 RADIUS 用户表无关；页面标题为“管理员账号”，
+  位于“系统管理”，避免与“认证管理 → 用户管理”混淆。
+- 管理员可新增管理员/审计员、修改角色、启用/禁用、重置密码、重置他人
+  MFA。密码策略复用 `lib/password-policy.ts`（至少 12 位、非 `admin123`、
+  非用户名、非纯数字）；重置密码接口不回显明文，也不把密码写入审计。
+- 最后启用的管理员不能被禁用或降级；写操作使用 MariaDB `GET_LOCK`
+  串行化。没有删除账号的接口。管理员不能通过账号页重置自己的密码/MFA，
+  应使用“修改密码”和“安全设置”。
+- TOTP：RFC 6238，SHA-1、30 秒、6 位、±1 step；secret 以 AES-256-GCM
+  加密存库，恢复码只存 bcrypt 哈希，`mfa_last_step` 拒绝同 step 重放。
+  绑定和关闭均需当前密码；绑定成功返回 8 个一次性恢复码，仅显示一次。
+- 登录顺序：密码 →（如已启用）TOTP/恢复码 → 正式 session。默认密码用户
+  若已启用 MFA，必须先完成 MFA，再进入 `/change-password`。
+- 账号禁用或角色变更后，后续 API/页面请求重新读取 `users` 行，立即生效；
+  不依赖 JWT 的 8 小时有效期。
+- 审计动作：`admin_user.create/update/enable/disable/reset_password/
+  reset_mfa`、`auth.mfa_enabled/disabled`、`auth.mfa_challenge/failed`。
+- 运维细节（密钥、迁移、恢复）见 `docs/CONFIG.md` “控制台账号与 TOTP MFA”。
+
 ## 5. 分阶段
 
 ### Phase 1（本次）
@@ -252,6 +278,10 @@ Web 控制台“认证管理”菜单的归类。目标是区分三类能力：
   成功响应会带 `X-Audit-Log: failed` 头。数据库故障期间审计行可能丢失，
   需要在 web 容器日志中监控 `[audit] write failed`。
 - 认证日志、用户、组、NAS 的读接口仅 `admin` 角色可访问。
+- 资产设备（`audit_ui.assets`）的读写接口仅 `admin` 可访问；该页面只维护
+  打印机 MAC 台账，不会同步 OPNsense。打印机零交互仍需在 OPNsense
+  `Captive Portal → Administration → Zones → Allowed MAC addresses` 手动
+  放行，删除台账也不会移除该放行项。
 - 不在浏览器端保存/展示 RADIUS 共享密钥。
 - 会话采集器对 `radius.radacct` 需要 `SELECT` 与 `UPDATE`；`UPDATE` 仅用于
   关闭门户已不存在的 open 行，SQL 始终带 `AcctStopTime IS NULL`，并按

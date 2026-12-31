@@ -4,8 +4,11 @@ import type { Role, SessionUser } from "./types";
 
 export const SESSION_COOKIE = "audit_session";
 export const SESSION_MAX_AGE_SECONDS = 8 * 60 * 60;
+export const MFA_CHALLENGE_COOKIE = "audit_mfa";
+export const MFA_CHALLENGE_MAX_AGE_SECONDS = 5 * 60;
 const JWT_ISSUER = "audit-web";
 const JWT_AUDIENCE = "audit-web";
+const MFA_AUDIENCE = "audit-web-mfa";
 
 function secretKey(): Uint8Array {
   const secret = process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
@@ -58,6 +61,54 @@ export async function verifySessionToken(
       ...(payload.must_change_password === true
         ? { mustChangePassword: true }
         : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface MfaChallenge {
+  username: string;
+  mustChangePassword: boolean;
+}
+
+/**
+ * Short-lived proof that the password step succeeded and the account still
+ * needs a second factor. It is deliberately a different audience from the
+ * session token so one can never be replayed as the other, and it contains no
+ * TOTP secret.
+ */
+export async function signMfaChallengeToken(
+  challenge: MfaChallenge,
+): Promise<string> {
+  return new SignJWT({
+    purpose: "mfa",
+    must_change_password: challenge.mustChangePassword,
+  })
+    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+    .setSubject(challenge.username)
+    .setIssuedAt()
+    .setExpirationTime(
+      Math.floor(Date.now() / 1000) + MFA_CHALLENGE_MAX_AGE_SECONDS,
+    )
+    .setIssuer(JWT_ISSUER)
+    .setAudience(MFA_AUDIENCE)
+    .sign(secretKey());
+}
+
+export async function verifyMfaChallengeToken(
+  token: string,
+): Promise<MfaChallenge | null> {
+  try {
+    const { payload } = await jwtVerify(token, secretKey(), {
+      algorithms: ["HS256"],
+      issuer: JWT_ISSUER,
+      audience: MFA_AUDIENCE,
+    });
+    if (payload.purpose !== "mfa" || !payload.sub) return null;
+    return {
+      username: payload.sub,
+      mustChangePassword: payload.must_change_password === true,
     };
   } catch {
     return null;

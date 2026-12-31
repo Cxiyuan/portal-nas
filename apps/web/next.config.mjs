@@ -3,7 +3,7 @@ const nextConfig = {
   output: 'standalone',
   reactStrictMode: true,
   poweredByHeader: false,
-  serverExternalPackages: ['mysql2', '@clickhouse/client'],
+  serverExternalPackages: ['mysql2', '@clickhouse/client', 'otplib', 'qrcode'],
   eslint: {
     // The image build does not install ESLint; TypeScript is still checked.
     ignoreDuringBuilds: true,

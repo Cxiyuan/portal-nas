@@ -1,5 +1,12 @@
 name: Build and push images
 
+# CI policy (details in deploy/README.md section 3.1):
+# - Tests and lint gate every image build; a failing check blocks GHCR pushes.
+# - Actions are pinned to full commit SHAs; Dockerfile base images to the
+#   multi-arch manifest-list digest, with the original tag kept for readers.
+# - Trivy reports HIGH/CRITICAL findings. It is report-only by default; a
+#   manual workflow_dispatch with fail_on_critical=true fails on CRITICAL.
+
 on:
   push:
     branches: [main]
@@ -10,23 +17,109 @@ on:
         description: "Best effort: set the four GHCR packages to public (needs package admin)"
         type: boolean
         default: false
+      fail_on_critical:
+        description: "Fail the Trivy scan on CRITICAL findings (default: report only)"
+        type: boolean
+        default: false
 
+# Least privilege: only the build job opts into packages: write.
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: images-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAMESPACE: cxiyuan
 
 jobs:
+  test-web:
+    name: test (web typecheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: apps/web
+        run: npm ci --no-audit --no-fund
+
+      # next-env.d.ts references .next/types/routes.d.ts. `next typegen`
+      # generates route types only; it does not run a production build.
+      - name: Generate route types
+        working-directory: apps/web
+        run: npx next typegen
+
+      # Typecheck only: no `next build` in CI.
+      - name: Typecheck
+        working-directory: apps/web
+        run: npx tsc --noEmit --incremental false
+
+  test-collector:
+    name: test (session-collector)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12" # matches services/session-collector/Dockerfile
+          cache: pip
+          cache-dependency-path: services/session-collector/requirements.txt
+
+      - name: Install dependencies
+        run: pip install --disable-pip-version-check -r services/session-collector/requirements.txt
+
+      - name: Run unit tests
+        working-directory: services/session-collector
+        run: python -m unittest discover -s tests
+
+  lint:
+    name: lint (shell + whitespace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Validate deploy shell scripts
+        run: bash -n deploy/scripts/*.sh
+
+      - name: Check whitespace in pull request diff
+        if: github.event_name == 'pull_request'
+        run: git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
+
   build:
     name: build (${{ matrix.name }})
+    needs: [test-web, test-collector, lint]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -45,14 +138,14 @@ jobs:
             image: portal-nas-zeek
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -60,33 +153,55 @@ jobs:
 
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}
+          # Highest priority so steps.meta.outputs.version is the unique
+          # per-commit tag scanned below, even when `latest` also moves.
           tags: |
+            type=sha,format=short,prefix=sha-,priority=1000
             type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,format=short,prefix=sha-
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.context }}/Dockerfile
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
+          # PRs load the image into the local daemon so Trivy can scan it
+          # without publishing. load and push are mutually exclusive.
+          load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,scope=${{ matrix.name }},mode=max
+
+      # Report-only by default (exit code 0). A manual dispatch with
+      # fail_on_critical=true scans CRITICAL only and fails the run on findings.
+      # On push runs the image is already in GHCR, so a failed gate marks the
+      # run failed but does not delete the pushed tag (see deploy/README.md).
+      - name: Scan image with Trivy (HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:${{ steps.meta.outputs.version }}
+          format: table
+          severity: ${{ inputs.fail_on_critical && 'CRITICAL' || 'HIGH,CRITICAL' }}
+          exit-code: ${{ inputs.fail_on_critical && '1' || '0' }}
+          ignore-unfixed: false
+          vuln-type: os,library
+          scanners: vuln
+          timeout: 10m
 
   make-public:
     name: Make GHCR packages public (best effort)
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.make_public == 'true'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
-      packages: write
     steps:
       - name: Try to change package visibility
         continue-on-error: true

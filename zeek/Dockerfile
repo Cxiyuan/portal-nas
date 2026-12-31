@@ -18,7 +18,9 @@
 # ---------------------------------------------------------------------------
 # Build stage: compile the plugin against the exact Zeek release in the image.
 # ---------------------------------------------------------------------------
-FROM zeek/zeek:9.0.2 AS plugin-builder
+# zeek/zeek:9.0.2 pinned to its multi-arch manifest-list digest. Update the
+# tag, digest, and the pinned-version notes in deploy/README.md together.
+FROM zeek/zeek:9.0.2@sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366 AS plugin-builder
 
 USER root
 
@@ -48,7 +50,7 @@ RUN cmake -S /build/clickhouse-writer -B /build/clickhouse-writer/build \
 # ---------------------------------------------------------------------------
 # Runtime stage: same Zeek release, only the plugin and site config added.
 # ---------------------------------------------------------------------------
-FROM zeek/zeek:9.0.2
+FROM zeek/zeek:9.0.2@sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366
 
 USER root
 

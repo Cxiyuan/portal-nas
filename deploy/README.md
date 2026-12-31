@@ -145,6 +145,55 @@ Pin production to `sha-<short>`; `latest` moves on every `main` push. The
 `*_IMAGE` variables in `.env` decide which reference Compose uses (defaults are
 in `deploy/.env.example`).
 
+### CI checks, scanning, and pinned versions
+
+Every run executes three checks before any image build:
+
+- `test-web`: `npm ci`, `npx next typegen` (route types only, not a build),
+  and `npx tsc --noEmit --incremental false` in `apps/web`; `next build` is
+  never run.
+- `test-collector`: Python 3.12, installs
+  `services/session-collector/requirements.txt`, then runs
+  `python -m unittest discover -s tests` (currently 48 tests).
+- `lint`: `bash -n deploy/scripts/*.sh`; pull requests also run
+  `git diff --check` against the base commit.
+
+The `build` matrix declares `needs: [test-web, test-collector, lint]`, so a
+failing check stops all four image builds and no GHCR push happens. The three
+checks run in parallel; the four image builds run in parallel after them.
+
+After each image build, Trivy scans the image's OS packages and language
+dependencies (`vuln-type: os,library`) and prints HIGH/CRITICAL findings. The
+default is report-only (`exit-code: 0`) because the first scans may expose
+inherited base-image findings. A manual `workflow_dispatch` with
+`fail_on_critical=true` scans CRITICAL only and fails the run on findings.
+Pull-request builds are loaded into the runner's daemon and scanned without
+pushing. On `main` the image is pushed before the scan, so a failed opt-in gate
+marks the run as failed but does not delete the already-pushed `sha-<short>`
+tag: never deploy a run whose scan gate failed. Making scanning a hard
+pre-push gate would require splitting build, scan, and push into separate
+steps/jobs.
+
+Pinned inputs:
+
+- Workflow actions use full commit SHAs with the release in a comment, for
+  example `actions/checkout@<sha> # v4.4.0`. To update one, resolve the new
+  tag with
+  `git ls-remote https://github.com/<owner>/<repo>.git refs/tags/<tag> 'refs/tags/<tag>^{}'`
+  and replace both the SHA and the comment.
+- Dockerfile base images use a tag plus the multi-arch manifest-list digest:
+  - `apps/web/Dockerfile`: `node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400`
+  - `deploy/ops-agent/Dockerfile`: `python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76`
+  - `services/session-collector/Dockerfile`: `python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76`
+  - `zeek/Dockerfile`: `zeek/zeek:9.0.2@sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366`
+
+  The digest is the manifest-list/index digest, not a per-platform manifest, so
+  it still resolves for `linux/amd64` and other platforms; the tag stays in the
+  reference for readability. Digest pins freeze base-image updates: bump the
+  tag and digest together, rebuild, and rerun the Trivy job when a base-image
+  release is needed. Compose service images (MariaDB, ClickHouse, FreeRADIUS)
+  are not covered by this workflow and keep their existing tags.
+
 First release:
 
 1. Push `main` (or run the workflow manually); the four matrix jobs build and
@@ -236,8 +285,10 @@ in the repository or workflow.
   and writes it back to `.env` (idempotent) so the server stays below the
   cgroup limit; see `docs/CONFIG.md`.
 - Web: `AUTH_SECRET`, `ADMIN_USER`, `ADMIN_PASSWORD`, `NEXTAUTH_URL`,
-  `WEB_BIND_IP`. `ADMIN_PASSWORD` only seeds an empty `audit_ui.users` table;
-  the default is accepted for the first login only and the UI forces a change.
+  `WEB_BIND_IP`, and optional `MFA_ENCRYPTION_KEY` (dedicated AES-256-GCM key
+  for console TOTP secrets; falls back to `AUTH_SECRET` when empty).
+  `ADMIN_PASSWORD` only seeds an empty `audit_ui.users` table; the default is
+  accepted for the first login only and the UI forces a change.
 - Collector: `OPNSENSE_URL`, `OPNSENSE_API_KEY`, `OPNSENSE_API_SECRET`,
   `OPNSENSE_ZONE_ID`, `OPNSENSE_VERIFY_TLS`, `COLLECTOR_POLL_SECONDS`,
   `COLLECTOR_RADACCT_REAP_GRACE_SECONDS`,

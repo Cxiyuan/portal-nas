@@ -1,9 +1,16 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { signSessionToken } from "@/lib/jwt";
+import {
+  MFA_CHALLENGE_COOKIE,
+  MFA_CHALLENGE_MAX_AGE_SECONDS,
+  signMfaChallengeToken,
+  signSessionToken,
+} from "@/lib/jwt";
 import { auditWarningHeaders, writeAuditLog } from "@/lib/server/audit-log";
 import {
   authenticate,
+  expiredMfaChallengeCookieOptions,
+  mfaChallengeCookieOptions,
   sessionCookieOptions,
   SESSION_COOKIE,
 } from "@/lib/server/auth";
@@ -56,8 +63,13 @@ export async function POST(request: NextRequest) {
     }
 
     let user: SessionUser | null = null;
+    let mfaEnabled = false;
+    let mfaConfigured = true;
     try {
-      user = await authenticate(username, password);
+      const result = await authenticate(username, password);
+      user = result.user;
+      mfaEnabled = result.mfaEnabled;
+      mfaConfigured = result.mfaConfigured;
     } catch (error) {
       noteFailure();
       await writeAuditLog(username, "auth.login_failed", { ip });
@@ -71,16 +83,60 @@ export async function POST(request: NextRequest) {
     }
 
     resetLoginFailures(rateKey);
+
+    if (mfaEnabled) {
+      if (!mfaConfigured) {
+        await writeAuditLog(user.username, "auth.mfa_config_error", { ip });
+        throw new HttpError(
+          500,
+          "两步验证配置异常，请联系管理员重置两步验证",
+        );
+      }
+
+      // Password is correct, but no full session is issued yet. The signed,
+      // HttpOnly challenge cookie is bound to this username and expires in
+      // five minutes; it is never accepted as a session token.
+      const challengeToken = await signMfaChallengeToken({
+        username: user.username,
+        mustChangePassword: user.mustChangePassword === true,
+      });
+      const auditOk = await writeAuditLog(user.username, "auth.mfa_challenge", {
+        ip,
+        role: user.role,
+      });
+      const response = NextResponse.json(
+        {
+          mfaRequired: true,
+          challengeExpiresAt: new Date(
+            Date.now() + MFA_CHALLENGE_MAX_AGE_SECONDS * 1000,
+          ).toISOString(),
+        },
+        { headers: auditWarningHeaders(auditOk) },
+      );
+      response.cookies.set(
+        MFA_CHALLENGE_COOKIE,
+        challengeToken,
+        mfaChallengeCookieOptions(),
+      );
+      return response;
+    }
+
     const token = await signSessionToken(user);
     const auditOk = await writeAuditLog(user.username, "auth.login", {
       ip,
       role: user.role,
+      mfa: false,
     });
     const response = NextResponse.json(
       { user },
       { headers: auditWarningHeaders(auditOk) },
     );
     response.cookies.set(SESSION_COOKIE, token, sessionCookieOptions());
+    response.cookies.set(
+      MFA_CHALLENGE_COOKIE,
+      "",
+      expiredMfaChallengeCookieOptions(),
+    );
     return response;
   } catch (error) {
     return handleRouteError(error);

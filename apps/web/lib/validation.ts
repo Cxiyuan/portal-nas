@@ -3,6 +3,11 @@ import { isIP } from "node:net";
 import { z } from "zod";
 
 import {
+  ASSET_CSV_MAX_BYTES,
+  ASSET_DEVICE_TYPES,
+} from "@/lib/asset-meta";
+import { normalizeMac } from "@/lib/mac";
+import {
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
 } from "@/lib/password-policy";
@@ -117,6 +122,78 @@ export const changePasswordSchema = z.object({
     .string()
     .min(PASSWORD_MIN_LENGTH, `新密码至少 ${PASSWORD_MIN_LENGTH} 位`)
     .max(PASSWORD_MAX_LENGTH, `新密码不能超过 ${PASSWORD_MAX_LENGTH} 位`),
+});
+
+const CONSOLE_USERNAME_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+// New console accounts are restricted to a simple ASCII form. The route
+// parameter schema is wider so accounts seeded from ADMIN_USER (or created by
+// an older SQL procedure) can still be listed, disabled and reset.
+export const consoleUsernameSchema = z
+  .string()
+  .trim()
+  .min(1, "请输入用户名")
+  .max(64, "用户名不能超过 64 个字符")
+  .regex(
+    CONSOLE_USERNAME_PATTERN,
+    "用户名仅支持字母、数字、点、下划线和中划线",
+  );
+
+export const consoleUsernameParamSchema = z
+  .string()
+  .trim()
+  .min(1, "用户名无效")
+  .max(128, "用户名不能超过 128 个字符")
+  .refine(
+    (value) => !/[\u0000-\u001f\u007f]/.test(value),
+    "用户名包含无效字符",
+  );
+
+export const mfaCodeSchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .min(1, "请输入验证码")
+    .max(64, "验证码长度无效"),
+});
+
+export const mfaSetupSchema = z.object({
+  currentPassword: z.string().min(1, "请输入当前密码").max(PASSWORD_MAX_LENGTH),
+});
+
+export const mfaDisableSchema = z.object({
+  currentPassword: z.string().min(1, "请输入当前密码").max(PASSWORD_MAX_LENGTH),
+  code: z.string().trim().min(1, "请输入验证码或恢复码").max(64),
+});
+
+export const adminUserCreateSchema = z.object({
+  username: consoleUsernameSchema,
+  password: z
+    .string()
+    .min(PASSWORD_MIN_LENGTH, `密码至少 ${PASSWORD_MIN_LENGTH} 位`)
+    .max(PASSWORD_MAX_LENGTH, `密码不能超过 ${PASSWORD_MAX_LENGTH} 位`),
+  role: z.enum(["admin", "auditor"]),
+});
+
+export const adminUserRoleSchema = z.object({
+  role: z.enum(["admin", "auditor"]),
+});
+
+export const adminUserEnabledSchema = z.object({
+  enabled: z.boolean(),
+});
+
+export const adminUserResetPasswordSchema = z.object({
+  password: z
+    .string()
+    .min(PASSWORD_MIN_LENGTH, `密码至少 ${PASSWORD_MIN_LENGTH} 位`)
+    .max(PASSWORD_MAX_LENGTH, `密码不能超过 ${PASSWORD_MAX_LENGTH} 位`),
+});
+
+export const adminUsersQuerySchema = z.object({
+  q: optionalText(64),
+  page: pageField,
+  pageSize: pageSizeField(20, 100),
 });
 
 const sessionTimeout = z.number().int().min(0).max(86400);
@@ -360,6 +437,85 @@ export type EventsQuery = z.infer<typeof eventsQuerySchema>;
 export type SessionsQuery = z.infer<typeof sessionsQuerySchema>;
 export type RadiusUserCreateInput = z.infer<typeof radiusUserCreateSchema>;
 export type RadiusUserUpdateInput = z.infer<typeof radiusUserUpdateSchema>;
+
+const NORMALIZED_MAC_PATTERN = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
+
+// Normalize on the way in so "AA-BB-CC-DD-EE-FF" and "aabbccddeeff" both end
+// up as the canonical lowercase colon form the collector keys assets by.
+const normalizedMacField = z.preprocess(
+  (value) => {
+    if (typeof value !== "string") return value;
+    return normalizeMac(value) ?? value.trim();
+  },
+  z
+    .string()
+    .min(1, "请输入 MAC 地址")
+    .max(17, "MAC 地址格式无效")
+    .regex(
+      NORMALIZED_MAC_PATTERN,
+      "MAC 地址格式无效，应为 6 组十六进制，如 aa:bb:cc:dd:ee:ff",
+    ),
+);
+
+export const assetMacParamSchema = normalizedMacField;
+
+export const assetsQuerySchema = z.object({
+  q: optionalText(128),
+  page: pageField,
+  pageSize: pageSizeField(20, 100),
+});
+
+export const assetCreateSchema = z.object({
+  mac: normalizedMacField,
+  assetId: z
+    .string()
+    .trim()
+    .min(1, "请输入资产编号")
+    .max(128, "资产编号不能超过 128 个字符"),
+  owner: optionalText(128),
+  department: optionalText(128),
+  deviceType: z.preprocess(
+    emptyToUndefined,
+    z.enum(ASSET_DEVICE_TYPES).default("other"),
+  ),
+  description: optionalText(255),
+});
+
+export const assetUpdateSchema = z.object({
+  assetId: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .trim()
+      .min(1, "资产编号不能为空")
+      .max(128, "资产编号不能超过 128 个字符")
+      .optional(),
+  ),
+  owner: optionalEditableText(128),
+  department: optionalEditableText(128),
+  deviceType: z.preprocess(
+    emptyToUndefined,
+    z.enum(ASSET_DEVICE_TYPES).optional(),
+  ),
+  description: optionalEditableText(255),
+});
+
+export const assetExportQuerySchema = z.object({
+  scope: z.preprocess(
+    emptyToUndefined,
+    z.enum(["all", "printer"]).default("all"),
+  ),
+});
+
+export const assetImportSchema = z.object({
+  csv: z
+    .string()
+    .min(1, "请提供 CSV 内容")
+    .max(ASSET_CSV_MAX_BYTES, "CSV 文件不能超过 1 MB"),
+});
+
+export type AssetCreateInput = z.infer<typeof assetCreateSchema>;
+export type AssetUpdateInput = z.infer<typeof assetUpdateSchema>;
 
 export const auditLogQuerySchema = z.object({
   page: pageField,

@@ -5,13 +5,32 @@ Browser never talks to ClickHouse or MariaDB directly.
 
 ## Auth / users
 
-- `POST /api/auth/login` — username/password login; sets HttpOnly `audit_session`. Failed attempts are limited per source IP + username (8/10 min), per source IP across usernames (40/10 min when the peer address is known), and by a 300/10 min process-wide backstop; exceeding any returns 429.
+- `POST /api/auth/login` — username/password login; sets HttpOnly `audit_session`. Failed attempts are limited per source IP + username (8/10 min), per source IP across usernames (40/10 min when the peer address is known), and by a 300/10 min process-wide backstop; exceeding any returns 429. If the account has TOTP enabled, no session is issued yet: the response is `{"mfaRequired":true,"challengeExpiresAt":"..."}` and a signed, HttpOnly, same-site `audit_mfa` challenge cookie (5 minutes, bound to the username) is set instead.
+- `POST /api/auth/mfa/verify` — body `{"code":"123456"}`. Requires the `audit_mfa` challenge cookie; accepts a 6-digit TOTP or a one-time recovery code. On success it clears the challenge cookie, sets `audit_session`, and returns `{"user":{...}}` (with `mustChangePassword` when the password step used the default password). TOTP accepts ±1 step, rejects a step already used (`mfa_last_step`), and recovery codes are consumed atomically. MFA attempts are limited per source IP + username (8/10 min) plus IP/global backstops; errors do not reveal whether an account exists.
+- `GET /api/auth/mfa` — current user's MFA status: `{"enabled":true,"setupPending":false,"recoveryCodesRemaining":8,"lastAdmin":false}`.
+- `POST /api/auth/mfa/setup` — body `{"currentPassword":"..."}`; requires a session and the current password. Returns `{secret, otpauthUrl, qrDataUrl}` once; the secret is stored encrypted and never placed in a JWT. Rejected when MFA is already enabled.
+- `POST /api/auth/mfa/enable` — body `{"code":"123456"}`; verifies the pending secret and returns eight one-time recovery codes **once**. Only bcrypt hashes of recovery codes are stored.
+- `POST /api/auth/mfa/disable` — body `{"currentPassword":"...","code":"123456|recovery-code"}`; accepts TOTP or a recovery code and clears the secret/enabled flag/recovery hashes/last step. The last enabled admin may disable MFA, but the UI shows a stronger warning.
 - `POST /api/auth/change-password` — body `{"currentPassword": "...", "newPassword": "..."}`; verifies the current password, enforces at least 12 chars / not `admin123` / not the username / not all digits, updates the bcrypt hash and audit log, and re-issues the session cookie without logging the user out.
-- `POST /api/auth/logout` — clears the session cookie.
+- `POST /api/auth/logout` — clears the session and MFA challenge cookies.
 - `GET /api/me` — current user + role (`admin` | `auditor`).
-- UI users live in MariaDB `audit_ui.users`; password hash bcryptjs.
+- UI users live in MariaDB `audit_ui.users`; password hash bcryptjs. MFA columns: `totp_secret` (AES-256-GCM ciphertext), `totp_enabled`, `mfa_recovery_hashes` (JSON array of bcrypt hashes), `mfa_last_step` (replay guard).
 - Seed admin from `ADMIN_USER` / `ADMIN_PASSWORD` only when `users` is empty. `ADMIN_PASSWORD` is not read after the row exists.
-- An account still using the default `admin123` receives a session with `mustChangePassword: true`. Until it calls change-password, every other authenticated API returns 403 and page navigation redirects to `/change-password`; logout and `/api/me` remain available.
+- An account still using the default `admin123` receives a session with `mustChangePassword: true`. Until it calls change-password, every other authenticated API returns 403 and page navigation redirects to `/change-password`; logout and `/api/me` remain available. If MFA is enabled, the second factor is completed first, then the session is forced to the change-password page.
+- Every authenticated server page/API re-reads the `audit_ui.users` row, so disabling an account or downgrading its role takes effect on the next request (the edge middleware still verifies only the JWT; server layouts/APIs are authoritative). A newly promoted auditor may need to log out and back in before the middleware lets it open `/admin` pages.
+
+## Admin: console accounts
+
+These endpoints manage `audit_ui.users` (people who log in to this console), not FreeRADIUS users. All are admin-only, same-origin, and re-check that the caller is still an enabled admin.
+
+- `GET /api/admin/users?q=&page=&pageSize=` — list with username, role, enabled, MFA state (`mfaEnabled`, `mfaPending`), timestamps and `self`. Never returns password hashes, TOTP secrets or recovery hashes.
+- `POST /api/admin/users` — body `{"username":"...","password":"...","role":"admin|auditor"}`. Username: 1–64 chars of letters, digits, `.`, `_`, `-`. Password policy is the same as above.
+- `PUT /api/admin/users/{username}` — body `{"role":"admin|auditor"}`.
+- `POST /api/admin/users/{username}/enabled` — body `{"enabled":true|false}`.
+- `POST /api/admin/users/{username}/reset-password` — body `{"password":"..."}`; the new password is validated but never returned or written to the audit log.
+- `POST /api/admin/users/{username}/reset-mfa` — clears secret, enabled flag, recovery hashes and last step.
+- Guardrails: the last enabled admin cannot be disabled or demoted (also serialized with a MariaDB advisory lock); there is no delete endpoint; admins cannot reset their own password or MFA through these routes (use `/change-password` and `/account/security`); responses signal `sessionInvalidated` when an admin disables/demotes itself so the UI can log out.
+- Audit actions: `admin_user.create`, `admin_user.update`, `admin_user.enable`, `admin_user.disable`, `admin_user.reset_password`, `admin_user.reset_mfa` (never include passwords, secrets or codes). Self-service MFA writes `auth.mfa_enabled` / `auth.mfa_disabled`; login/MFA failures write `auth.login_failed` / `auth.mfa_failed`.
 
 ## Overview
 
@@ -197,8 +216,60 @@ instead of returning 400, and the full replace clears the orphan
 ## Admin: audit log
 
 - `GET /api/admin/audit-log?page=&pageSize=` — read-only audit trail (admin only).
-- Records: login success/failure, logout, settings updates, RADIUS user CRUD, account force disconnect (`account.force_disconnect`), ops-agent apply actions.
+- Records: login success/failure (including MFA challenge/failure), logout, password changes, MFA enable/disable, console account CRUD/role/enable/disable/password-reset/MFA-reset (`admin_user.*`), settings updates, RADIUS user CRUD, asset create/update/delete/import (`asset.create`, `asset.update`, `asset.delete`, `asset.import`), account force disconnect (`account.force_disconnect`), ops-agent apply actions.
 - Audit writes are best-effort: the mutation has already committed when the row is written. If the insert fails, the API still returns success and adds `X-Audit-Log: failed`; the failure is logged as structured JSON (`[audit] write failed`). Audit rows can therefore be lost during a MariaDB outage — monitor the web container log.
+
+## Admin: assets
+
+`audit_ui.assets` is the device ledger for printers and other non-user
+devices. The session-collector reads it (`SELECT mac, asset_id, owner,
+department, description`) and uses it as a device label; the web UI never
+changes OPNsense. All asset endpoints are admin-only (same as the audit-log
+and RADIUS admin APIs).
+
+- `GET /api/admin/assets?q=&page=&pageSize=` — list/search by MAC, asset ID,
+  owner or department. MAC input in any accepted format is matched against
+  the normalized stored value.
+- `POST /api/admin/assets` — create.
+- `PUT /api/admin/assets/{mac}` — update; `{mac}` is the primary key and is
+  immutable (delete and recreate to change a MAC).
+- `DELETE /api/admin/assets/{mac}` — delete the ledger row only.
+- `GET /api/admin/assets/export?scope=all|printer` — CSV export
+  (`scope=all` default). `printer` emits a single `mac` column for
+  `device_type = 'printer'` rows and is capped at 10000 rows
+  (`X-Result-Truncated: true` when capped).
+- `POST /api/admin/assets/import` — body `{"csv": "..."}`. UTF-8 CSV up to
+  1 MB / 2000 data rows. The header must contain `mac` and `asset_id`; the
+  optional columns are `owner`, `department`, `device_type`
+  (`printer` / `other`, default `other`) and `description`. Existing MACs are
+  updated, new MACs inserted. Validation is all-or-nothing: any invalid row
+  returns `400` with `{ "error", "errors": [{ "line", "message" }] }` and
+  writes no rows. Success returns
+  `{ "ok": true, "total", "created", "updated", "errors": [] }`.
+
+Create body:
+
+```json
+{
+  "mac": "aa:bb:cc:dd:ee:ff",
+  "assetId": "PRN-FLOOR2-01",
+  "owner": "张三",
+  "department": "财务",
+  "deviceType": "printer",
+  "description": "2 楼财务打印机"
+}
+```
+
+MAC input accepts colons, hyphens, dots, whitespace or no separators and is
+always stored as lowercase colon form (`aa:bb:cc:dd:ee:ff`); a duplicate MAC
+returns `409`. `assetId` is required (max 128); `owner`/`department` max 128;
+`description` max 255. Asset records contain no credentials or secrets.
+
+**Printer zero-interaction authentication is still configured in OPNsense.**
+A MAC marked `printer` must also be added to
+**Services → Captive Portal → Administration → Zones → Allowed MAC
+addresses**. The asset page/API does not call OPNsense; deleting an asset does
+not remove the OPNsense allow-list entry.
 
 ## Admin: settings
 

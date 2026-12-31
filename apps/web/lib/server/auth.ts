@@ -5,6 +5,7 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import { cookies } from "next/headers";
 
 import {
+  MFA_CHALLENGE_MAX_AGE_SECONDS,
   SESSION_COOKIE,
   SESSION_MAX_AGE_SECONDS,
   verifySessionToken,
@@ -22,6 +23,8 @@ interface UserRow {
   password_hash: string;
   role: Role;
   enabled: number;
+  totp_secret: string | null;
+  totp_enabled: number;
 }
 
 export { SESSION_COOKIE, SESSION_MAX_AGE_SECONDS };
@@ -30,7 +33,21 @@ export const getSession = async (): Promise<SessionUser | null> => {
   const store = await cookies();
   const token = store.get(SESSION_COOKIE)?.value;
   if (!token) return null;
-  return verifySessionToken(token);
+  const session = await verifySessionToken(token);
+  if (!session) return null;
+
+  // The JWT only proves that a session was issued; account state is read from
+  // MariaDB on every authenticated request so disabling an account or
+  // changing its role takes effect immediately instead of at token expiry.
+  // The middleware cannot query the DB, but layouts and every API do this.
+  const row = await findSessionUser(session.username);
+  if (!row || !row.enabled) return null;
+
+  return {
+    username: row.username,
+    role: row.role,
+    ...(session.mustChangePassword ? { mustChangePassword: true } : {}),
+  };
 };
 
 export interface RequireSessionOptions {
@@ -71,10 +88,30 @@ function constantTimeEqual(a: string, b: string): boolean {
   return timingSafeEqual(left, right);
 }
 
+async function findSessionUser(
+  username: string,
+): Promise<{ username: string; role: Role; enabled: number } | null> {
+  const [rows] = await getPool().query<RowDataPacket[]>(
+    `SELECT username, role, enabled
+       FROM ${uiTable("users")}
+      WHERE username = ?
+      LIMIT 1`,
+    [username],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    username: String(row.username),
+    role: row.role === "admin" ? "admin" : "auditor",
+    enabled: Number(row.enabled),
+  };
+}
+
 async function findUser(username: string): Promise<UserRow | null> {
   const pool = getPool();
   const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT username, password_hash, role, enabled
+    `SELECT username, password_hash, role, enabled,
+            totp_secret, totp_enabled
        FROM ${uiTable("users")}
       WHERE username = ?
       LIMIT 1`,
@@ -89,6 +126,8 @@ async function findUser(username: string): Promise<UserRow | null> {
     password_hash: String(row.password_hash),
     role: row.role === "admin" ? "admin" : "auditor",
     enabled: Number(row.enabled),
+    totp_secret: row.totp_secret === null ? null : String(row.totp_secret),
+    totp_enabled: Number(row.totp_enabled ?? 0),
   };
 }
 
@@ -134,10 +173,17 @@ async function seedAdminIfTableEmpty(
   }
 }
 
+export interface AuthenticateResult {
+  user: SessionUser;
+  mfaEnabled: boolean;
+  /** False when totp_enabled is set but the encrypted secret is missing. */
+  mfaConfigured: boolean;
+}
+
 export async function authenticate(
   username: string,
   password: string,
-): Promise<SessionUser> {
+): Promise<AuthenticateResult> {
   let user = await findUser(username);
 
   if (!user) {
@@ -160,9 +206,13 @@ export async function authenticate(
   const mustChangePassword = isDefaultPassword(password);
 
   return {
-    username: user.username,
-    role: user.role,
-    ...(mustChangePassword ? { mustChangePassword: true } : {}),
+    user: {
+      username: user.username,
+      role: user.role,
+      ...(mustChangePassword ? { mustChangePassword: true } : {}),
+    },
+    mfaEnabled: user.totp_enabled === 1,
+    mfaConfigured: Boolean(user.totp_secret),
   };
 }
 
@@ -228,5 +278,18 @@ export function sessionCookieOptions() {
 }
 
 export function expiredCookieOptions() {
+  return { ...sessionCookieOptions(), maxAge: 0 };
+}
+
+/**
+ * The MFA challenge cookie is intentionally short-lived and separate from the
+ * session cookie. It is HttpOnly + same-site and only proves the password
+ * step; it is never accepted as a session token.
+ */
+export function mfaChallengeCookieOptions() {
+  return { ...sessionCookieOptions(), maxAge: MFA_CHALLENGE_MAX_AGE_SECONDS };
+}
+
+export function expiredMfaChallengeCookieOptions() {
   return { ...sessionCookieOptions(), maxAge: 0 };
 }

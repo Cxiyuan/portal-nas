@@ -22,7 +22,7 @@ import {
 } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { apiFetch } from "@/lib/client/api";
-import type { LoginResponse } from "@/lib/types";
+import type { LoginResult } from "@/lib/types";
 
 export function LoginForm() {
   const router = useRouter();
@@ -38,10 +38,16 @@ export function LoginForm() {
     setError(null);
     setLoading(true);
     try {
-      const { user } = await apiFetch<LoginResponse>("/api/auth/login", {
+      const result = await apiFetch<LoginResult>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({ username: username.trim(), password }),
       });
+      if (!("user" in result)) {
+        router.replace("/login/mfa");
+        router.refresh();
+        return;
+      }
+      const { user } = result;
       router.replace(
         user.mustChangePassword ? "/change-password" : "/dashboard",
       );

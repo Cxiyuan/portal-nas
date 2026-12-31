@@ -14,11 +14,14 @@ import {
   LayoutDashboard,
   LogOut,
   MonitorSmartphone,
+  Printer,
   Receipt,
   Search,
   Server,
   Settings2,
   ScrollText,
+  ShieldCheck,
+  UserCog,
   Users,
   UsersRound,
 } from "lucide-react";
@@ -97,6 +100,8 @@ const AUTH_NAV: NavItem[] = [
 
 const ADMIN_NAV: NavItem[] = [
   { href: "/admin/settings", label: "系统设置", icon: Settings2 },
+  { href: "/admin/users", label: "管理员账号", icon: UserCog },
+  { href: "/admin/assets", label: "资产设备", icon: Printer },
   { href: "/admin/audit-log", label: "审计日志", icon: ScrollText },
   { href: "/admin/health", label: "系统健康", icon: Activity },
 ];
@@ -120,11 +125,20 @@ function pageMeta(pathname: string): { section: string; title: string } {
   if (pathname.startsWith("/admin/settings")) {
     return { section: "系统管理", title: "系统设置" };
   }
+  if (pathname.startsWith("/admin/users")) {
+    return { section: "系统管理", title: "管理员账号" };
+  }
+  if (pathname.startsWith("/admin/assets")) {
+    return { section: "系统管理", title: "资产设备" };
+  }
   if (pathname.startsWith("/admin/audit-log")) {
     return { section: "系统管理", title: "审计日志" };
   }
   if (pathname.startsWith("/admin/health")) {
     return { section: "系统管理", title: "系统健康" };
+  }
+  if (pathname.startsWith("/account/security")) {
+    return { section: "审计工作台", title: "安全设置" };
   }
   if (pathname.startsWith("/sessions")) {
     return { section: "审计工作台", title: "会话管理" };
@@ -200,11 +214,13 @@ function SidebarUser({
   user,
   onLogout,
   onChangePassword,
+  onSecuritySettings,
   loggingOut,
 }: {
   user: SessionUser;
   onLogout: () => void;
   onChangePassword: () => void;
+  onSecuritySettings: () => void;
   loggingOut: boolean;
 }) {
   return (
@@ -249,6 +265,10 @@ function SidebarUser({
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
+              <DropdownMenuItem onSelect={() => onSecuritySettings()}>
+                <ShieldCheck data-icon />
+                安全设置
+              </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => onChangePassword()}>
                 <KeyRound data-icon />
                 修改密码
@@ -339,6 +359,7 @@ export function AppShell({
               user={user}
               onLogout={() => void handleLogout()}
               onChangePassword={() => router.push("/change-password")}
+              onSecuritySettings={() => router.push("/account/security")}
               loggingOut={loggingOut}
             />
           </SidebarFooter>

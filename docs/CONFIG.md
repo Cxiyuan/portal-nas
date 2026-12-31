@@ -60,6 +60,11 @@ AUTH_SECRET=change-me
 ADMIN_USER=admin
 ADMIN_PASSWORD=admin123
 NEXTAUTH_URL=http://10.44.77.9
+# Optional dedicated key for encrypting TOTP secrets (AES-256-GCM).
+# When empty, AUTH_SECRET / NEXTAUTH_SECRET is used. Rotating either value
+# makes existing TOTP secrets unreadable; affected accounts need an admin
+# MFA reset. Generate with: openssl rand -hex 32
+# MFA_ENCRYPTION_KEY=
 
 # OPNsense Session API (collector)
 # Bootstrap fallback only; configure the real API key/secret in the web UI
@@ -88,6 +93,43 @@ Certificate automation is intentionally out of scope for the current phase.
 The OPNsense captive portal stays HTTP-only; no ACME, no self-signed portal
 certificate, and no option 114 HTTPS API until a public domain + DNS-01 cert
 is introduced later.
+
+### 控制台账号与 TOTP MFA
+
+`audit_ui.users` 是**本控制台登录账号**，与 FreeRADIUS 的 RADIUS 用户无关。
+管理员在 **系统管理 → 管理员账号**（`/admin/users`）维护；任何登录用户可在
+**账号菜单 → 安全设置**（`/account/security`）自助绑定 TOTP。
+
+- 迁移：`contracts/mariadb-ui-schema.sql` 用
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS ...` 幂等增加
+  `totp_secret`、`totp_enabled`、`mfa_recovery_hashes`、`mfa_last_step`；
+  `deploy.sh` 每次部署都会重放该文件，无需手工迁移。
+- 存储：`totp_secret` 使用 AES-256-GCM 加密（格式
+  `v1.<iv>.<tag>.<ciphertext>`）；恢复码只保存 bcrypt 哈希；`mfa_last_step`
+  记录已接受的最大 TOTP step，防止同一 30 秒验证码重放。
+- 密钥：优先使用 `MFA_ENCRYPTION_KEY`，未设置时回退到
+  `AUTH_SECRET`/`NEXTAUTH_SECRET`。更换密钥（或 `AUTH_SECRET`）会使已有
+  TOTP 密钥无法解密，用户无法完成两步验证，需管理员在账号页“重置 MFA”
+  后重新绑定。密钥只存在于容器环境变量，不进入 JWT、浏览器存储或日志。
+- 绑定：确认当前密码 → 展示 otpauth 二维码/密钥 → 输入一次有效验证码
+  → 返回 8 个恢复码（只显示一次，可复制/下载）。恢复码一次性消费。
+- 登录：密码正确且 `totp_enabled=1` 时先返回 `mfaRequired` 并写入 5 分钟
+  的签名 `audit_mfa` HttpOnly 挑战 cookie；TOTP（±1 step）或恢复码验证
+  通过后才签发正式 `audit_session`。同一 step 不能使用两次。若密码仍是
+  默认 `admin123`，**先完成 MFA，再强制修改密码**，避免仅凭密码的会话
+  进入改密流程。
+- 关闭/重置：用户自助关闭需当前密码 + 有效 TOTP/恢复码；最后一个启用的
+  管理员也允许关闭，但页面提示风险。管理员重置他人 MFA 会清除
+  secret/enabled/recovery/last step 并写审计；管理员不能通过账号页重置
+  自己的密码或 MFA（应使用修改密码/安全设置）。
+- 保护规则：不能禁用或降级最后一个启用的管理员（写操作通过 MariaDB
+  `GET_LOCK` 串行化，避免并发绕过）；控制台账号页没有删除操作。禁用账号
+  或修改角色后，后续 API/页面请求会重新读取 `audit_ui.users`，立即失效，
+  无需等待 8 小时 JWT 过期。
+- 注意：重置密码或 MFA **不会**撤销该账号已签发的会话（JWT 无服务端会话
+  表）；如需立即阻断，请同时禁用账号。禁用后下一次请求即被拒绝。
+- 新增运行依赖：`otplib`（RFC 6238 TOTP，30 秒/6 位/SHA-1）与 `qrcode`
+  （服务端生成二维码 PNG data URL）。
 
 ### OPNsense API key / secret
 
@@ -133,6 +175,28 @@ reports as “已离线”, not as a server error. Source of truth:
 `scripts/captiveportal/disconnect.py` (L41–L49).
 
 Secrets are never committed. `.env.example` contains placeholders only.
+
+### 打印机零交互认证与资产台账
+
+**系统管理 → 资产设备**（`/admin/assets`）维护 MariaDB `audit_ui.assets`：
+`mac, asset_id, owner, department, device_type, description, updated_at`。
+`device_type` 取 `printer` / `other`（默认 `other`），升级时由
+`contracts/mariadb-ui-schema.sql` 中的
+`ALTER TABLE assets ADD COLUMN IF NOT EXISTS device_type ...` 幂等补列。
+会话采集器只读取台账做设备标签，不改变认证行为。
+
+打印机要做到零交互认证，**仍需在 OPNsense 手动放行 MAC**：
+
+**Services → Captive Portal → Administration → Zones → Allowed MAC addresses**
+
+页面上的“导出打印机 MAC CSV”只导出 `device_type=printer` 的 MAC（单列，
+含 `mac` 表头）；去掉表头后把 MAC 逐行粘贴到该列表并保存/应用。Web UI
+**不会**调用 OPNsense 修改该配置；删除资产台账行也不会移除 OPNsense 的
+放行项，需要同时在 OPNsense 侧移除，否则打印机仍会零交互上线。
+
+CSV 导入（`POST /api/admin/assets/import`）表头至少包含 `mac,asset_id`，
+可选 `owner,department,device_type,description`。文件上限 1 MB / 2000 行；
+任意一行校验失败则整批不写入，并逐行报告行号和原因；已存在的 MAC 会被更新。
 
 ## RADIUS timeout and health checks (R2)
 
